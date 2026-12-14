@@ -40,6 +40,17 @@ test('paging visits every camera exactly once when no cameras are pinned', async
   }
 });
 
+test('camera tiles use the measured toolbar footprint and move below a wide toolbar', async () => {
+  const { cameraPage, cameraLayout } = await moduleOf();
+  const { entries, slots } = cameraPage(['a', 'b', 'c', 'd']);
+  const open = cameraLayout(920, 500, entries, slots);
+  const toolbar = cameraLayout(920, 500, entries, slots, new Map(), { right: 275, bottom: 60 });
+  const stacked = cameraLayout(700, 450, entries, slots, new Map(), { right: 580, bottom: 70 });
+  assert.equal(open[0].width, 184);
+  assert.ok(toolbar.every(tile => tile.x >= 275));
+  assert.ok(stacked.every(tile => tile.y >= 70 && tile.y + tile.height < 450));
+});
+
 test('pins retain exact slots and coordinates through every page, including the final page', async () => {
   const { cameraPage, cameraLayout } = await moduleOf();
   const ids = Array.from({ length: 11 }, (_, i) => 'v' + i), pins = ['v0', null, 'v6'];
@@ -88,6 +99,8 @@ class Element {
   append(...children) { this.children.push(...children); }
   setAttribute(name, value) { this.attrs[name] = value; }
   addEventListener(type, callback) { this.listeners[type] = callback; }
+  getBoundingClientRect() { return { width: parseFloat(this.style.width) }; }
+  setPointerCapture() {}
   querySelector(selector) { return this.children.find(el => (el.className || '').split(' ').includes(selector.slice(1))) || null; }
   click() { if (!this.disabled) this.listeners.click?.({ stopPropagation() {} }); }
 }
@@ -113,6 +126,20 @@ test('gallery arrows and pin buttons preserve video elements and handle joins, d
   assert.equal(pinned.el.style.left, initialLeft);
   assert.equal(pinned.el.children[0], video);
   assert.equal(status.textContent, '2 / 3');
+  const resize = pinned.el.querySelector('.camera-resize');
+  assert.equal(pinned.el.style.width, '184px');
+  const beforeResize = parseFloat(pinned.el.style.width);
+  resize.listeners.pointerdown({ button: 0, pointerId: 1, clientX: 600 });
+  assert.ok(/\bresizing\b/.test(pinned.el.className));
+  resize.listeners.pointermove({ pointerId: 1, clientX: 490 });
+  resize.listeners.lostpointercapture();
+  assert.doesNotMatch(pinned.el.className, /\bresizing\b/);
+  assert.ok(parseFloat(pinned.el.style.width) > beforeResize);
+  resize.listeners.keydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+  assert.equal(pinned.el.style.width, beforeResize + 'px');
+  const sizeStatus = box.querySelector('.camera-size-status');
+  assert.equal(sizeStatus.attrs['aria-live'], 'polite');
+  assert.equal(sizeStatus.textContent, `Person 1 camera, ${beforeResize} pixels wide`);
   gallery.layout(390, 219);
   assert.equal(pinned.el.hidden, false);
   pinned.name = 'Renamed'; gallery.sync(tiles);
@@ -123,4 +150,30 @@ test('gallery arrows and pin buttons preserve video elements and handle joins, d
   assert.equal(pinned.el.hidden, false);
   gallery.sync(new Map()); assert.equal(box.className.includes('has-cameras'), false);
   assert.equal(nav.hidden, true);
+});
+
+test('camera size settings stay independent when one gallery moves between stage and sidebar', async () => {
+  const layoutUrl = urlOf(source('camera-layout.js'));
+  const { createCameraGallery } = await import(urlOf(source('camera-gallery.js').replace("'./camera-layout.js'", JSON.stringify(layoutUrl))));
+  const doc = { createElement: tag => new Element(tag, doc) };
+  const box = new Element('div', doc), tile = new Element('div', doc);
+  const gallery = createCameraGallery(box);
+  box.clientWidth = 200;
+  gallery.sync(new Map([['person', { el: tile, name: 'Person' }]]));
+  gallery.layout(900, 540);
+  const button = tile.querySelector('.camera-resize');
+  const key = value => button.listeners.keydown({ key: value, preventDefault() {}, stopPropagation() {} });
+  key('ArrowRight');
+  assert.equal(tile.style.width, '200px');
+  box.parentElement = { matches: () => true };
+  tile.getBoundingClientRect = () => ({ width: parseFloat(tile.style['--camera-side-width'] || '150') });
+  key('ArrowLeft');
+  assert.equal(tile.style['--camera-side-width'], '134px');
+  assert.equal(tile.style.width, '200px');
+  box.parentElement = { matches: () => false };
+  tile.getBoundingClientRect = () => ({ width: parseFloat(tile.style.width) });
+  gallery.layout(900, 540);
+  key('ArrowLeft');
+  assert.equal(tile.style.width, '184px');
+  assert.equal(tile.style['--camera-side-width'], '134px');
 });

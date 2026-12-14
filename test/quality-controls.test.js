@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict'), fs = 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 
 function fixture(kind = 'anime') {
-  const handlers = {}, row = {}, classes = new Set(), requested = [];
+  const handlers = {}, row = {}, classes = new Set(), requested = [], saved = {};
   const pop = { hidden: false, querySelector: () => row, addEventListener: (type, fn) => { handlers[type] = fn; } };
   const hls = { levels: [{ height: 720 }, { height: 1080 }], autoLevelEnabled: true, loadLevel: -1 };
   const context = vm.createContext({ S: { movie: { kind } }, filePlayback: { hls, source: { type: 'hls-js' } },
@@ -11,20 +11,21 @@ function fixture(kind = 'anime') {
     $: id => id === '#playerMorePop' ? pop : { addEventListener: (_, fn) => { handlers.done = fn; } },
     setHtml: (el, html) => { el.html = html; }, esc: String, moreMenu: { update() {} },
     visualPrefs: {}, visuals: { reasons: [] }, isTheater: false, window: {},
-    remote: { linked: true, post: m => requested.push(m) }, ytMedia: { setNativeControls(show) { this.nativeControls = show; } },
+    remote: { linked: true, post: m => requested.push(m) }, ytMedia: { qualityLevels: [1080, 720, 480], playingQuality: 720, fit() { this.fitted = true; } },
+    store: { get: (k, d) => saved[k] ?? d, set: (k, v) => { saved[k] = v; } },
     stage: { classList: { add: c => classes.add(c), remove: c => classes.delete(c) } } });
   const source = read('public/js/ui/sources.js');
   vm.runInContext(source.slice(source.indexOf('function renderMoreControls()'), source.indexOf('function renderVisualControls()')), context);
   context.renderMoreControls();
-  return { context, handlers, hls, row, pop, classes, requested };
+  return { context, handlers, hls, row, pop, classes, requested, saved };
 }
 
 test('HLS quality choices use actual levels, switch locally, and reject invalid indices', () => {
   const f = fixture(); assert.match(f.row.html, /Auto/); assert.match(f.row.html, /720p/); assert.match(f.row.html, /1080p/);
-  f.handlers.change({ target: { matches: () => true, value: '1' } }); assert.equal(f.hls.nextLevel, 1);
+  f.handlers.change({ target: { matches: s => s === '[data-quality]', value: '1' } }); assert.equal(f.hls.nextLevel, 1);
   assert.equal(f.context.video.currentTime, 80);
-  f.handlers.change({ target: { matches: () => true, value: '99' } }); assert.equal(f.hls.nextLevel, 1);
-  f.handlers.change({ target: { matches: () => true, value: '-1' } }); assert.equal(f.hls.nextLevel, -1);
+  f.handlers.change({ target: { matches: s => s === '[data-quality]', value: '99' } }); assert.equal(f.hls.nextLevel, 1);
+  f.handlers.change({ target: { matches: s => s === '[data-quality]', value: '-1' } }); assert.equal(f.hls.nextLevel, -1);
 });
 
 test('quality lists every advertised resolution without minimum or maximum caps', () => {
@@ -34,11 +35,12 @@ test('quality lists every advertised resolution without minimum or maximum caps'
   assert.equal((f.row.html.match(/<option /g) || []).length, heights.length + 1);
 });
 
-test('YouTube quality exposes native controls and Done restores the custom player', () => {
-  const f = fixture('youtube'); assert.match(f.row.html, /Player settings/);
-  f.handlers.click({ target: { closest: () => ({}) } });
-  assert.ok(f.classes.has('youtube-settings')); assert.equal(f.context.ytMedia.nativeControls, true); assert.equal(f.pop.hidden, true);
-  f.handlers.done(); assert.equal(f.classes.size, 0); assert.equal(f.context.ytMedia.nativeControls, false);
+test('YouTube quality is chosen in the Watch Party menu and applied without reloading the player', () => {
+  const f = fixture('youtube');
+  assert.match(f.row.html, /data-yt-quality/); assert.match(f.row.html, /now 720p/); assert.match(f.row.html, />1080p</);
+  assert.doesNotMatch(f.row.html, /Player settings/);
+  f.handlers.change({ target: { matches: s => s === '[data-yt-quality]', value: '1080' } });
+  assert.equal(f.saved['wp.youtubeQuality'], 1080); assert.equal(f.context.ytMedia.fitted, true);
 });
 
 test('subscription-service quality is routed to its real player through the extension', () => {

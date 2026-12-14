@@ -42,8 +42,10 @@ export function loadYouTubeApi() {
   return ytApiPromise;
 }
 
+const QUALITY_HEIGHT = { highres: 4320, hd2880: 2880, hd2160: 2160, hd1440: 1440, hd1080: 1080, hd720: 720, large: 480, medium: 360, small: 240, tiny: 144 };
+
 export class YouTubeMedia extends AdapterBase {
-  constructor(host, { captionPreference = () => ({}), onCaptionsChange = () => {}, loadCaptionMetadata = null } = {}) {
+  constructor(host, { captionPreference = () => ({}), onCaptionsChange = () => {}, loadCaptionMetadata = null, qualityPreference = () => 0 } = {}) {
     super();
     this.host = host;          // element the player is placed in
     this.p = null;
@@ -57,6 +59,7 @@ export class YouTubeMedia extends AdapterBase {
     this.captionPreference = captionPreference;
     this.onCaptionsChange = onCaptionsChange;
     this.loadCaptionMetadata = loadCaptionMetadata;
+    this.qualityPreference = qualityPreference; // wanted picture height, 0 = let YouTube decide
     this.captionTracks = [];
     this.captionsAvailable = null;
     this.captionsEnabled = false;
@@ -77,9 +80,14 @@ export class YouTubeMedia extends AdapterBase {
     const frame = this.host.querySelector?.('iframe');
     if (!frame) return;
     const W = this.host.clientWidth, H = this.host.clientHeight, pad = 120;
-    if (this.nativeControls || !this.aspect || !W || !H || (this.captionsEnabled && performance.now() >= (this.cropUntil || 0))) { frame.style.cssText = ''; return; }
+    if (!this.aspect || !W || !H) { frame.style.cssText = ''; return; }
     const w = Math.min(W, H * this.aspect), h = w / this.aspect;
-    frame.style.cssText = `position:absolute;left:${(W - w) / 2}px;top:${(H - h) / 2 - pad}px;width:${w}px;height:${h + 2 * pad}px;clip-path:inset(${pad}px 0)`;
+    // YouTube ignores quality requests and picks a quality from the size of its frame. So the frame is laid out
+    // with the picture at the wanted height and then scaled (k) to fit: the viewer chooses, nothing reloads.
+    const quality = Number(this.qualityPreference()) || 0, k = quality ? h / quality : 1;
+    const crop = !(this.captionsEnabled && performance.now() >= (this.cropUntil || 0));
+    const [left, top, width, height] = crop ? [(W - w) / 2, (H - h) / 2 - pad * k, w / k, h / k + 2 * pad] : [0, 0, W / k, H / k];
+    frame.style.cssText = `position:absolute;left:${left}px;top:${top}px;width:${width}px;height:${height}px;transform-origin:0 0;transform:scale(${k})${crop ? `;clip-path:inset(${pad}px 0)` : ''}`;
   }
   // With captions on: hide the overlay after a skip or a resume, then give the captions their strip back.
   cropFor(ms) {
@@ -90,11 +98,9 @@ export class YouTubeMedia extends AdapterBase {
     this.cropTimer = setTimeout(() => this.fit(), ms + 50);
   }
 
-  async open(movie, startAt = () => 0, nativeControls = false) {
+  async open(movie, startAt = () => 0) {
     this.close();
     this.movie = movie;
-    this.nativeControls = nativeControls;
-    this.host.closest?.('.stage')?.classList.toggle('youtube-settings', nativeControls);
     this.error = null;
     this.src = `yt:${movie.videoId}`;
     this.ready = false;
@@ -125,7 +131,7 @@ export class YouTubeMedia extends AdapterBase {
       videoId: movie.videoId,
       host: 'https://www.youtube-nocookie.com',
       width: '100%', height: '100%',
-      playerVars: { controls: Number(nativeControls), disablekb: 1, rel: 0, playsinline: 1, iv_load_policy: 3, fs: 0, autoplay: 0, start: Math.max(0, Math.floor(startAt())),
+      playerVars: { controls: 0, disablekb: 1, rel: 0, playsinline: 1, iv_load_policy: 3, fs: 0, autoplay: 0, start: Math.max(0, Math.floor(startAt())),
         cc_load_policy: 1, ...(this.captionLanguage ? { cc_lang_pref: this.captionLanguage } : {}) },
       events: {
         onReady: () => {
@@ -135,7 +141,6 @@ export class YouTubeMedia extends AdapterBase {
           this.p.setVolume(Math.round(this._volume * 100));
           this.readCaptions();
           this.fit();
-          if (this.nativeControls) this.p.wakeUpControls?.();
           this.emit('loadedmetadata'); this.emit('canplay');
         },
         onApiChange: () => { if (generation === this.generation) this.readCaptions(); },
@@ -146,18 +151,14 @@ export class YouTubeMedia extends AdapterBase {
     });
   }
 
-  setNativeControls(show) {
-    if (!this.movie || show === this.nativeControls) return;
-    const position = this.currentTime, at = performance.now(), playing = !this.paused;
-    return this.open(this.movie, () => position + (playing ? (performance.now() - at) / 1000 : 0), show);
-  }
+  // Picture heights YouTube offers for this video, and the one it is playing now.
+  get qualityLevels() { try { return (this.p?.getAvailableQualityLevels?.() || []).map(q => QUALITY_HEIGHT[q]).filter(Boolean); } catch { return []; } }
+  get playingQuality() { try { return QUALITY_HEIGHT[this.p?.getPlaybackQuality?.()] || 0; } catch { return 0; } }
 
   close() {
     this.generation++;
     if (this.p && this.p.destroy) { try { this.p.destroy(); } catch {} }
     this.p = null; this.ready = false; this.state = -1; this.src = ''; this.movie = null;
-    this.nativeControls = false;
-    this.host.closest?.('.stage')?.classList.remove('youtube-settings');
     this.captionTracks = []; this.captionsAvailable = null; this.captionError = ''; this.captionDefault = '';
     this.captionSources = []; this.captionTranslations = []; this.captionMetadataKnown = false; this.captionLoading = false;
     this.captionApplied = '';
@@ -382,12 +383,14 @@ export class RemoteMedia extends AdapterBase {
       const request = this.updateRequests.get(m.id);
       if (request) { clearTimeout(request.timer); this.updateRequests.delete(m.id); request.resolve(m.result || { status: 'error' }); }
     }
-    else if (m.type === 'catalog-launch-result') { if (this.movie?.launchId === m.id) this.onLaunchResult?.(m); }
+    else if (m.type === 'catalog-launch-result') {
+      if (this.movie?.launchId === m.id) { clearTimeout(this.launchTimer); this.onLaunchResult?.(m); }
+    }
     else if (m.type === 'ext-problem') { this.onProblem && this.onProblem(m); }
     else if (m.type === 'linked') {
       this.linked = true; this.linkInfo = m; this.onInfo();
       // a newly linked tab gets the party's level right away
-      this.cmd({ op: 'volume', v: this._volume }); if (this._muted) this.cmd({ op: 'mute', m: true });
+      this.cmd({ op: 'volume', v: this._volume }); this.cmd({ op: 'mute', m: this._muted });
     }
     else if (m.type === 'unlinked') { this.linked = false; this.st = null; this.emit('waiting'); this.onInfo(); }
     else if (m.type === 'status') this.onStatus(m.st);
@@ -400,6 +403,8 @@ export class RemoteMedia extends AdapterBase {
       this.onUserVolume && this.onUserVolume(this._volume, this._muted);
     }
     else if (m.type === 'user') {
+      if (this.movie?.service === 'netflix' && !this.movie.browsing && m.url &&
+          canonicalUrl(m.url) !== canonicalUrl(this.movie.url)) return;
       // the viewer just used the site's own controls: the tab is where they want it, don't pull it back
       this.holdUntil = Math.max(this.holdUntil || 0, performance.now() + 1500);
       if (m.url && this.st && this.st.url && canonicalUrl(m.url) !== canonicalUrl(this.st.url)) this.urlChangedAt = performance.now();
@@ -411,7 +416,14 @@ export class RemoteMedia extends AdapterBase {
   }
 
   onStatus(st) {
-    const prev = this.st;
+    let prev = this.st;
+    const netflixTitleChanged = this.movie?.service === 'netflix' && prev?.url && st.url &&
+      canonicalUrl(prev.url) !== canonicalUrl(st.url);
+    if (netflixTitleChanged && canonicalUrl(st.url) === canonicalUrl(this.movie.url)) {
+      prev = null;
+      this.holdUntil = 0;
+      this.externalChangeAt = 0;
+    }
     const hadMeta = prev && prev.dur;
     const prevAt = this.stAt;
     this.st = st;
@@ -443,17 +455,29 @@ export class RemoteMedia extends AdapterBase {
   }
 
   open(movie) {
+    const hasNetflixFrame = movie.service === 'netflix' && !movie.browsing && this.st?.url &&
+      canonicalUrl(this.st.url) === canonicalUrl(movie.url) && performance.now() - this.stAt <= 4000;
     this.movie = movie;
+    clearTimeout(this.launchTimer);
+    if (movie.launchTitle && movie.launchId) this.launchTimer = setTimeout(() => {
+      if (this.movie?.launchId === movie.launchId && this.present && this.access?.allowed !== false) {
+        this.onLaunchResult?.({ id: movie.launchId, error: 'The service has not responded. Choose the title and press Play or Resume in the service.' });
+      }
+    }, 22000);
     this.src = `ext:${movie.service}`;
-    this.st = null;
+    if (!hasNetflixFrame) this.st = null;
     this.seekingTarget = null;
+    if (movie.service === 'netflix') {
+      this.pausedOverride = null;
+      this.holdUntil = 0;
+      this.externalChangeAt = 0;
+    }
     this.post({ type: 'watch', service: movie.service, url: movie.url, launchTitle: movie.launchTitle || '', launchId: movie.launchId || movie.id, playbackRef: movie.playbackRef || null, blockPopups: movie.strict !== false });
   }
-  close() { this.movie = null; this.src = ''; this.st = null; this.post({ type: 'unwatch' }); }
+  close() { clearTimeout(this.launchTimer); this.movie = null; this.src = ''; this.st = null; this.post({ type: 'unwatch' }); }
   openTab() { if (this.movie) this.post({ type: 'open', service: this.movie.service, url: this.movie.url }); }
   showTab() { this.post({ type: 'show' }); }
   navigate(url) { this.post({ type: 'navigate', url }); }
-  advance(url) { this.cmd({ op: 'next', url }); }
   // the page the streaming tab is on (kept across title changes, which clear the rest of the status)
   get pageUrl() { return this.lastUrl || (this.st && this.st.url) || ''; } // the freshest: status and page reports both update lastUrl
   get signingIn() { return !!(this.page && this.page.signin && performance.now() - this.page.at < 8000); }
@@ -473,10 +497,17 @@ export class RemoteMedia extends AdapterBase {
     });
   }
   overlay(item) { if (this.linked) this.post({ type: 'overlay', item }); }
-  cmd(c) { this.post({ type: 'cmd', cmd: c }); }
+  cmd(c) {
+    if (this.movie?.service === 'netflix' && !this.movie.browsing && ['play', 'pause', 'seek', 'rate'].includes(c.op)) {
+      c = { ...c, url: this.movie.url };
+    }
+    this.post({ type: 'cmd', cmd: c });
+  }
 
   get readyState() {
     if (!this.st || performance.now() - this.stAt > 4000) return 0;
+    if (this.movie?.service === 'netflix' && !this.movie.browsing &&
+        canonicalUrl(this.st.url) !== canonicalUrl(this.movie.url)) return 0;
     return (this.st.buffering || this.st.ad) ? 2 : 4;
   }
   get paused() { return this.pausedOverride != null ? this.pausedOverride : (!this.st || this.st.paused); }
@@ -544,7 +575,7 @@ export const SERVICE_SEARCH = {
   appletv: q => `https://tv.apple.com/search?term=${q}`,
 };
 // The extension version this page was built for (the build checks it matches extension/manifest.json).
-export const LATEST_EXT_VERSION = '1.17.17';
+export const LATEST_EXT_VERSION = '1.17.32';
 // Updater-only releases must not prevent compatible Netflix players from opening.
 export const REQUIRED_EXT_VERSION = '1.17.8';
 export const extOutdated = (v, required = REQUIRED_EXT_VERSION) => { const a = String(v || '0').split('.').map(Number), b = required.split('.').map(Number); for (let i = 0; i < 4; i++) { if ((a[i] || 0) < b[i]) return true; if ((a[i] || 0) > b[i]) return false; } return false; };

@@ -14,6 +14,36 @@ const ROOT = path.resolve(__dirname, '..');
 const APP_ROOT = require('../server/tools').ROOT;
 const read = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
+test('a folder change during a scan publishes the new library before returning', async t => {
+  const { Library } = require('../server/library');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp-library-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const first = path.join(temp, 'first'), second = path.join(temp, 'second');
+  fs.mkdirSync(first); fs.mkdirSync(second);
+  fs.writeFileSync(path.join(first, 'First.mp4'), Buffer.alloc(1e6));
+  fs.writeFileSync(path.join(second, 'Second.mp4'), Buffer.alloc(1e6));
+  const library = new Library({ config: { cacheDir: path.join(temp, 'cache'), folders: [first] }, tools: {}, save() {} });
+  const scanFolders = library.scanFolders.bind(library);
+  const scanStarted = Promise.withResolvers(), resumeScan = Promise.withResolvers(), queued = Promise.withResolvers();
+  library.scanFolders = async folders => {
+    if (folders.includes(first)) {
+      scanStarted.resolve();
+      await resumeScan.promise;
+    }
+    return scanFolders(folders);
+  };
+  const scan = library.scan.bind(library);
+  const initial = scan();
+  await scanStarted.promise;
+  library.scan = () => { const result = scan(); queued.resolve(); return result; };
+  const changed = library.setFolders([second]);
+  await queued.promise;
+  resumeScan.resolve();
+  await Promise.all([initial, changed]);
+  assert.deepEqual(library.list().items.map(movie => movie.title), ['Second']);
+  assert.equal(library.scanning, false);
+});
+
 test('AAC stream copy converts ADTS framing before writing fragmented MP4', () => {
   const { buildHlsArgs } = require('../server/library');
   const info = { video: { index: 0 }, audios: [{ index: 1, codec: 'aac', channels: 2 }] };

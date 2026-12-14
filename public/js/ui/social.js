@@ -2,7 +2,7 @@
 import { closePops, isFs, noPerm, poke, seekBy, sendCmd, togglePlay, togglePop } from './controls.js';
 import { $, $$, M, S, avatar, canControl, clientId, conn, esc, fmtTime, hue, icon, isHost, isTheater, kindOf, localPos, mesh, randId, remote, room, setHtml, stage, store } from './core.js';
 import { loadLibrary, openInvite } from './host.js';
-import { dockPushSoon, openNetflixSeparate, theaterPost, theaterSvc } from './services.js';
+import { dockPushSoon, openNetflixSeparate, theaterPost, theaterReportSoon, theaterSvc } from './services.js';
 import { renderMoreControls, visuals } from './sources.js';
 import { createCameraGallery } from '../camera-gallery.js';
 import { createNotificationCenter } from '../notifications.js';
@@ -15,7 +15,26 @@ function buildReactions() {
   $('#reactPop').innerHTML = html;
   $('#tbReactPop').innerHTML = html;
 }
-const chatDraft = WpEmoji.createDraft($('#chatInput'));
+const chatDraft = WpEmoji.createDraft($('#chatInput'), { onError: message => toast(message, { kind: 'error' }) });
+const sideChatInput = $('#chatInput');
+let sideChatFocused = false;
+function setSideChatFocus(active) {
+  if (!isTheater || sideChatFocused === active) return;
+  sideChatFocused = active;
+  theaterPost({ wpTheater: 'chat-focus', active });
+}
+if (isTheater) {
+  document.addEventListener('focusin', e => setSideChatFocus(e.target === sideChatInput));
+  sideChatInput.addEventListener('focusout', e => {
+    if (sideChatFocused && !e.relatedTarget) theaterPost({ wpTheater: 'chat-blur' });
+  });
+  sideChatInput.addEventListener('keydown', e => {
+    if (e.key === 'Tab') setSideChatFocus(false);
+  });
+  document.addEventListener('pointerdown', e => {
+    if (e.target !== sideChatInput) setSideChatFocus(false);
+  }, true);
+}
 const chatPicker = WpEmoji.create($('#chatEmojiPop'), { load: loadEmojiCatalog, giphyKey: () => S.settings.giphyKey || '', onPick: emoji => {
   if (!(isHost || S.perms.chat)) return noPerm('chat');
   chatDraft.pick(emoji); closePops();
@@ -82,6 +101,13 @@ function toast(text, { kind = 'info', actions = [], timeout = 4000 } = {}) {
 }
 window.addEventListener('message', e => {
   if (!isTheater || e.source !== window.parent || !e.data || e.origin !== location.ancestorOrigins?.[0] || !/^chrome-extension:\/\/[a-p]{32}$/.test(e.origin)) return;
+  if (e.data.wpTheater === 'release-chat-focus') { setSideChatFocus(false); return; }
+  if (e.data.wpTheater === 'restore-chat-focus') {
+    if (sideChatFocused && !sideChatInput.disabled && sideChatInput.getClientRects().length) {
+      sideChatInput.focus({ preventScroll: true });
+    }
+    return;
+  }
   if (e.data.wpTheater === 'pip-state') {
     S.theaterPip = !!e.data.open;
     $('#pipBtn').classList.toggle('live', S.theaterPip);
@@ -99,7 +125,8 @@ window.addEventListener('message', e => {
 
 function addChat(m, live) {
   S.chatLog.push({ id: m.id, name: m.name || '', text: m.text || '', ts: m.ts || Date.now(), host: !!m.host, system: !!m.system, me: m.from === clientId, movieId: m.movieId || null, position: Number.isFinite(m.position) ? m.position : null });
-  if (S.chatLog.length > 120) S.chatLog.splice(0, S.chatLog.length - 120);
+  let chatSize = S.chatLog.reduce((total, entry) => total + entry.text.length, 0);
+  while (S.chatLog.length > 120 || chatSize > 512 * 1024) chatSize -= S.chatLog.shift().text.length;
   dockPushSoon();
   popRender(false);
   const list = $('#chatList');
@@ -169,6 +196,7 @@ function sendChat(input) {
   input.value = ''; input.dispatchEvent(new Event('input'));
 }
 $('#chatForm').addEventListener('submit', e => { e.preventDefault(); sendChat($('#chatInput')); });
+WpEmoji.createDraft($('#quickChatInput'), { onError: message => toast(message, { kind: 'error' }) });
 $('#quickChat').addEventListener('submit', e => { e.preventDefault(); sendChat($('#quickChatInput')); $('#quickChat').hidden = true; poke(); });
 function openQuickChat() { $('#quickChat').hidden = false; $('#quickChatInput').focus(); poke(); }
 $('#quickChatBtn').addEventListener('click', openQuickChat);
@@ -184,23 +212,52 @@ function renderBadges() {
   pb.textContent = pending;
 }
 
+let tabRevision = 0;
 function setTab(t) {
+  tabRevision++;
   S.tab = t;
   for (const b of $$('.tab')) {
     const active = b.dataset.tab === t;
     b.classList.toggle('active', active);
     b.setAttribute('aria-selected', String(active));
+    b.tabIndex = active ? 0 : -1;
   }
   for (const p of $$('.panel')) p.classList.toggle('active', p.dataset.panel === t);
   if (t === 'chat') { S.unread = 0; renderBadges(); const l = $('#chatList'); l.scrollTop = l.scrollHeight; }
   if (t === 'library') loadLibrary();
 }
 function transitionTab(t) {
-  if (visuals.motion && document.startViewTransition && S.tab !== t) document.startViewTransition(() => setTab(t));
+  if (visuals.motion && document.startViewTransition && S.tab !== t) {
+    const revision = ++tabRevision;
+    document.startViewTransition(() => { if (revision === tabRevision) setTab(t); });
+  }
   else setTab(t);
 }
 for (const b of $$('.tab')) b.addEventListener('click', () => transitionTab(b.dataset.tab));
-for (const b of $$('[data-open-tab]')) b.addEventListener('click', () => { room.classList.remove('no-sidebar'); setTab(b.dataset.openTab); });
+$('.tabs').addEventListener('keydown', e => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const tabs = $$('.tab').filter(tab => isHost || !tab.classList.contains('host-only'));
+  const current = tabs.indexOf(e.target.closest('.tab'));
+  if (current < 0) return;
+  let next;
+  switch (e.key) {
+    case 'ArrowLeft': next = tabs[(current - 1 + tabs.length) % tabs.length]; break;
+    case 'ArrowRight': next = tabs[(current + 1) % tabs.length]; break;
+    case 'Home': next = tabs[0]; break;
+    case 'End': next = tabs.at(-1); break;
+    default: return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  setTab(next.dataset.tab);
+  next.focus();
+});
+for (const b of $$('[data-open-tab]')) b.addEventListener('click', () => {
+  room.classList.remove('no-sidebar');
+  store.set('wp.sidebar', true);
+  setTab(b.dataset.openTab);
+  $(`#tab-${b.dataset.openTab}`)?.focus();
+});
 setTab('chat');
 if (store.get('wp.sidebar', true) === false) room.classList.add('no-sidebar');
 $('#sidebarBtn').addEventListener('click', () => {
@@ -210,86 +267,281 @@ $('#sidebarBtn').addEventListener('click', () => {
 });
 
 const localPreview = new MediaStream();
-async function startLocal(kind) {
+const localMediaRequests = new Map();
+const cameraDeviceBtn = $('#cameraDeviceBtn');
+const cameraDeviceDialog = $('#cameraDeviceDialog');
+const cameraDeviceSelect = $('#cameraDeviceSelect');
+const cameraDeviceStatus = $('#cameraDeviceStatus');
+function cancelLocalMediaRequests() { localMediaRequests.clear(); }
+
+async function refreshCameraDevices() {
+  if (!cameraDeviceDialog.open) return;
+  try {
+    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.deviceId);
+    if (!cameraDeviceDialog.open) return;
+    const option = (value, name) => Object.assign(document.createElement('option'), { value, textContent: name });
+    cameraDeviceSelect.replaceChildren(option('', 'System default'), ...devices.map((d, index) => option(d.deviceId, d.label || `Camera ${index + 1}`)));
+    cameraDeviceSelect.value = devices.some(d => d.deviceId === store.get('wp.cameraDevice', '')) ? store.get('wp.cameraDevice', '') : '';
+    cameraDeviceStatus.textContent = devices.length ? '' : 'Turn on your camera once to see the available inputs.';
+  } catch { cameraDeviceStatus.textContent = 'This browser could not list your cameras.'; }
+}
+cameraDeviceBtn.addEventListener('click', () => {
+  cameraDeviceDialog.showModal(); theaterReportSoon(); refreshCameraDevices();
+});
+cameraDeviceDialog.addEventListener('close', theaterReportSoon);
+cameraDeviceSelect.addEventListener('change', async () => {
+  const device = cameraDeviceSelect.value;
+  if (!S.cam) { store.set('wp.cameraDevice', device); return; }
+  cameraDeviceSelect.disabled = true;
+  await startLocal('video', device);
+  await refreshCameraDevices();
+  cameraDeviceSelect.disabled = false;
+});
+navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameraDevices);
+
+async function startLocal(kind, selectedCamera) {
+  if (localMediaRequests.has(kind)) return;
   if (!(isHost || S.perms.camera)) return noPerm('camera');
   if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     toast(window.isSecureContext ? 'This browser doesn\'t support camera or mic here.' : 'Webcams need the secure link. Ask the host to switch the invite to "Secure · webcams on" and send it again.', { kind: 'error', timeout: 7000 });
     return;
   }
+  const request = {};
+  localMediaRequests.set(kind, request);
+  renderLocalMediaButtons();
   try {
     const constraints = kind === 'video'
       ? { video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 30 } } }
       : { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-    const track = stream.getTracks()[0];
-    track.addEventListener('ended', () => stopLocal(kind));
+    const cameraDevice = kind === 'video' ? selectedCamera ?? store.get('wp.cameraDevice', '') : '';
+    if (cameraDevice) constraints.video.deviceId = { exact: cameraDevice };
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia(constraints); }
+    catch (error) {
+      if (!cameraDevice || selectedCamera !== undefined || !['NotFoundError', 'OverconstrainedError'].includes(error.name)) throw error;
+      delete constraints.video.deviceId;
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+    }
+    if (localMediaRequests.get(kind) !== request || !(isHost || S.perms.camera)) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    const track = stream.getTracks().find(track => track.kind === kind);
+    if (!track) {
+      for (const unexpected of stream.getTracks()) unexpected.stop();
+      throw new Error('The browser did not return a ' + (kind === 'video' ? 'camera' : 'microphone') + ' track.');
+    }
+    track.addEventListener('ended', () => { if (mesh.local[kind] === track) stopLocal(kind); });
     await mesh.setLocalTrack(kind, track);
-    if (kind === 'video') S.cam = true; else S.mic = true;
+    if (localMediaRequests.get(kind) !== request) return;
+    if (kind === 'video') {
+      S.cam = true;
+      if (selectedCamera !== undefined) store.set('wp.cameraDevice', selectedCamera);
+    } else S.mic = true;
     if (kind === 'audio' && !S._headphoneTip) { S._headphoneTip = true; toast('Tip: wear headphones so the movie sound doesn\'t echo into your mic.', { timeout: 6000 }); }
   } catch (err) {
+    if (localMediaRequests.get(kind) !== request) return;
     const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
-    toast(denied ? `Your browser blocked the ${kind === 'video' ? 'camera' : 'microphone'}. Allow it in the address bar and try again.` : `Couldn't start your ${kind === 'video' ? 'camera' : 'microphone'} (${err && err.name}).`, { kind: 'error', timeout: 6000 });
+    toast(denied ? `Your browser blocked the ${kind === 'video' ? 'camera' : 'microphone'}. Allow it in the address bar and try again.` : err?.name === 'Error' ? err.message : `Couldn't start your ${kind === 'video' ? 'camera' : 'microphone'} (${err && err.name}).`, { kind: 'error', timeout: 6000 });
+  } finally {
+    if (localMediaRequests.get(kind) === request) {
+      localMediaRequests.delete(kind);
+      afterLocalChange();
+    }
   }
-  afterLocalChange();
 }
 async function stopLocal(kind) {
   if (!mesh) return;
+  localMediaRequests.delete(kind);
   await mesh.setLocalTrack(kind, null);
   if (kind === 'video') S.cam = false; else S.mic = false;
   afterLocalChange();
 }
+function renderMediaButton(button, kind) {
+  const video = kind === 'video';
+  const name = video ? 'Camera' : 'Microphone';
+  const glyph = video ? 'cam' : 'mic';
+  const on = video ? S.cam : S.mic;
+  const pending = localMediaRequests.has(kind);
+  const retrying = !!mesh?.retrying?.has(kind);
+  const image = on ? glyph : `${glyph}-off`;
+  if (button.dataset.icon !== image) {
+    button.dataset.icon = image;
+    button.innerHTML = icon(image);
+  }
+  button.classList.toggle('live', !!on);
+  button.setAttribute('aria-label', name);
+  button.setAttribute('aria-pressed', String(!!on));
+  button.setAttribute('aria-busy', String(pending || retrying));
+  button.classList.toggle('media-retrying', retrying);
+  button.title = pending ? `Cancel starting ${name.toLowerCase()}`
+    : retrying ? `Reconnecting ${name.toLowerCase()}. Activate to turn it off.`
+      : `Turn ${name.toLowerCase()} ${on ? 'off' : 'on'}`;
+}
+function renderPopoutMediaButtons() {
+  if (!S.pipWin) return;
+  for (const [id, kind] of [['cam', 'video'], ['mic', 'audio']]) {
+    const button = S.pipWin.document.querySelector(`[data-pop="${id}"]`);
+    if (!button) continue;
+    renderMediaButton(button, kind);
+    button.disabled = !(isHost || S.perms.camera);
+  }
+}
 function afterLocalChange() {
   conn.send({ type: 'media', cam: S.cam, mic: S.mic });
-  for (const [name, on, ids] of [['cam', S.cam, ['#camBtn', '#tbCam']], ['mic', S.mic, ['#micBtn', '#tbMic']]]) {
-    for (const id of ids) { $(id).innerHTML = icon(on ? name : `${name}-off`); $(id).classList.toggle('live', on); }
-  }
+  renderLocalMediaButtons();
   renderMoreControls();
   renderCams();
 }
-$('#camBtn').addEventListener('click', () => (S.cam ? stopLocal('video') : startLocal('video')));
-$('#micBtn').addEventListener('click', () => (S.mic ? stopLocal('audio') : startLocal('audio')));
+function renderLocalMediaButtons() {
+  cameraDeviceBtn.hidden = !navigator.mediaDevices?.enumerateDevices || !(isHost || S.perms.camera);
+  for (const id of ['#camBtn', '#tbCam']) renderMediaButton($(id), 'video');
+  for (const id of ['#micBtn', '#tbMic']) renderMediaButton($(id), 'audio');
+  renderPopoutMediaButtons();
+}
+$('#camBtn').addEventListener('click', () => (S.cam || localMediaRequests.has('video') ? stopLocal('video') : startLocal('video')));
+$('#micBtn').addEventListener('click', () => (S.mic || localMediaRequests.has('audio') ? stopLocal('audio') : startLocal('audio')));
 
 const tiles = new Map();
-const cameraGallery = createCameraGallery($('#cams'));
+const cameraBox = $('#cams');
+const cameraGallery = createCameraGallery(cameraBox);
+
+// Video tiles are always silent. A separate audio element plays each microphone,
+// including people with no camera, so audio permissions cannot block the picture.
+const peerAudio = new Map(), blockedPeerAudio = new Set();
+const peerAudioButton = $('#peerAudioBtn');
+let peerAudioPrompt = false;
+function updatePeerAudioButton() {
+  peerAudioButton.hidden = !blockedPeerAudio.size;
+}
+function playCameraVideo(element) {
+  element.play().catch(error => { if (error.name !== 'AbortError') toast(error.message, { kind: 'error' }); });
+}
+function getPeerAudio(id) {
+  if (!peerAudio.has(id)) {
+    const element = document.createElement('audio');
+    element.addEventListener('pause', () => {
+      if (element.isConnected && element.src && S.peers.get(id)?.media?.mic) renderPeerAudio();
+    });
+    document.body.appendChild(element);
+    peerAudio.set(id, element);
+  }
+  return peerAudio.get(id);
+}
+function playPeerAudio(element) {
+  const src = element.src;
+  element.play().then(() => {
+    if (element.src === src) blockedPeerAudio.delete(element);
+    updatePeerAudioButton();
+  }).catch(error => {
+    if (error.name !== 'NotAllowedError' || !element.isConnected || element.src !== src) return;
+    blockedPeerAudio.add(element);
+    updatePeerAudioButton();
+    if (!peerAudioPrompt) {
+      peerAudioPrompt = true;
+      toast('Enable microphone audio to hear your party.', { timeout: 30000,
+        actions: [{ label: 'Enable audio', primary: true, run: retryPeerAudio }] });
+    }
+  });
+}
+function retryPeerAudio() {
+  peerAudioPrompt = false;
+  for (const element of blockedPeerAudio) {
+    if (!element.isConnected || !element.src) blockedPeerAudio.delete(element);
+    else playPeerAudio(element);
+  }
+  updatePeerAudioButton();
+}
+function renderPeerAudio() {
+  for (const [id, element] of peerAudio) {
+    const person = S.peers.get(id);
+    if (person?.media?.mic && element.src) {
+      if (element.paused && !blockedPeerAudio.has(element)) playPeerAudio(element);
+    } else {
+      blockedPeerAudio.delete(element);
+      element.pause();
+      // Retain the user's audio activation across mic toggles. The relay
+      // detaches the old MediaSource on stop so no muted speech is buffered.
+      if (!person) { element.remove(); peerAudio.delete(id); }
+    }
+  }
+  if (!blockedPeerAudio.size) peerAudioPrompt = false;
+  updatePeerAudioButton();
+}
+peerAudioButton.addEventListener('click', retryPeerAudio);
+for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, retryPeerAudio, { capture: true });
 
 function placeTiles() {
+  const toolbar = stage.querySelector?.('.anime-actions');
+  const rect = toolbar?.getBoundingClientRect();
+  const stageRect = rect?.width > 0 ? stage.getBoundingClientRect() : null;
   cameraGallery.sync(tiles);
-  cameraGallery.layout(stage.clientWidth, stage.clientHeight);
+  cameraGallery.layout(stage.clientWidth, stage.clientHeight,
+    stageRect ? { right: rect.right - stageRect.left, bottom: rect.bottom - stageRect.top } : null);
+}
+
+function placeCameraGallery() {
+  if (S.pipWin) return;
+  const home = theaterSvc() ? $('#sideCams') : stage;
+  if (cameraBox.parentNode === home) return;
+  if (home === stage) stage.insertBefore(cameraBox, $('#chatFloat'));
+  else home.appendChild(cameraBox);
+  cameraBox.querySelectorAll('video').forEach(v => v.play().catch(() => {}));
+  placeTiles();
 }
 
 function renderCams() {
   if (!mesh) return;
-  const box = $('#cams');
+  renderPeerAudio();
+  const previewTrack = S.cam ? mesh.local.video : null;
+  const previousTrack = localPreview.getVideoTracks()[0] || null;
+  if (previousTrack !== previewTrack) {
+    if (previousTrack) localPreview.removeTrack(previousTrack);
+    if (previewTrack) localPreview.addTrack(previewTrack);
+  }
   // Only people sharing video get a tile; camera-off participants (mic-only or nothing) show no tile.
   const want = [];
   if (S.cam) want.push({ id: clientId, name: S.me?.name || S.name, self: true, media: { cam: S.cam, mic: S.mic } });
-  for (const [id, p] of S.peers) if (p.media && p.media.cam) want.push({ id, name: p.name, self: false, media: p.media });
+  for (const [id, p] of S.peers) {
+    const cameraState = mesh.cameraState(id);
+    if (p.media?.cam && cameraState) want.push({ id, name: p.name, self: false, media: p.media, cameraState });
+  }
   const keep = new Set(want.map(w => w.id));
-  for (const [id, t] of tiles) if (!keep.has(id)) { t.el.remove(); tiles.delete(id); }
+  for (const [id, t] of tiles) if (!keep.has(id)) { t.v.srcObject = null; t.el.remove(); tiles.delete(id); }
   for (const w of want) {
     let t = tiles.get(w.id);
     if (!t) {
       const el = document.createElement('div');
       el.className = 'tile' + (w.self ? ' self' : '');
-      el.innerHTML = `<video autoplay playsinline ${w.self ? 'muted' : ''}></video><div class="avatar">${avatar(w.name, '')}</div><div class="label"></div>`;
-      box.appendChild(el);
+      el.innerHTML = `<video autoplay playsinline muted></video><div class="avatar">${avatar(w.name, '')}</div><span class="camera-status" hidden>Waiting for video</span><div class="label"></div>`;
+      cameraBox.appendChild(el);
       t = { el, v: el.querySelector('video') };
       tiles.set(w.id, t);
     }
     t.name = w.self ? 'your' : w.name;
     const stream = w.self ? localPreview : S.remoteStreams.get(w.id);
-    if (w.self) {
-      for (const tr of localPreview.getTracks()) localPreview.removeTrack(tr);
-      if (mesh.local.video) localPreview.addTrack(mesh.local.video);
+    if (stream && t.v.srcObject !== stream) { t.v.srcObject = stream; playCameraVideo(t.v); }
+    else if (stream && t.v.paused) playCameraVideo(t.v);
+    else if (!stream && t.v.srcObject) t.v.srcObject = null;
+    const hasPicture = stream?.getVideoTracks().some(track => track.readyState === 'live' && !track.muted);
+    t.el.querySelector('.avatar').hidden = !!hasPicture;
+    const status = t.el.querySelector('.camera-status');
+    if (status) {
+      const reduced = w.cameraState === 'reduced' && hasPicture;
+      status.textContent = reduced ? 'Reduced quality' : w.cameraState === 'recovering' ? 'Reconnecting camera…' : 'Waiting for video';
+      status.hidden = !!hasPicture && !reduced;
     }
-    if (stream && t.v.srcObject !== stream) { t.v.srcObject = stream; t.v.play().catch(() => {}); }
-    t.el.querySelector('.avatar').hidden = !!w.media.cam;
-    t.v.style.visibility = w.media.cam ? 'visible' : 'hidden';
+    t.v.style.visibility = hasPicture ? 'visible' : 'hidden';
     t.el.querySelector('.label').innerHTML = `${icon(w.media.mic ? 'mic' : 'mic-off')}<span>${esc(w.self ? 'You' : w.name)}</span>`;
   }
   placeTiles();
 }
-if (window.ResizeObserver) new ResizeObserver(() => placeTiles()).observe(stage);
+if (window.ResizeObserver) {
+  const cameraLayoutObserver = new ResizeObserver(() => placeTiles());
+  cameraLayoutObserver.observe(stage);
+  const toolbar = stage.querySelector('.anime-actions');
+  if (toolbar) cameraLayoutObserver.observe(toolbar);
+}
 
 function renderPeople() {
   renderBadges();
@@ -297,15 +549,17 @@ function renderPeople() {
   const pending = S.people.filter(p => !p.admitted);
   const here = S.people.filter(p => p.admitted);
   let html = '';
+  let controls = isHost ? `<div class="section-label">Room</div><div class="row"><button class="btn sm ${S.settings.locked ? 'primary' : ''}" data-lock>${S.settings.locked ? 'Room locked · unlock' : 'Lock room'}</button><button class="btn sm ghost" data-rename>Rename yourself</button></div>` : '';
   if (isHost && pending.length) {
     html += `<div class="pending-box"><div class="section-label">Waiting to join</div>` + pending.map(p => `
       <div class="person"><div class="person-top">${avatar(p.name)}<div class="nm"><span>${esc(p.name)}</span></div>
-      <div class="icons"><button class="btn sm primary" data-admit="${p.id}">Let in</button><button class="btn sm" data-deny="${p.id}">Deny</button></div></div></div>`).join('') + '</div>';
+      <div class="icons"><span class="sub">Waiting</span></div></div></div>`).join('') + '</div>';
+    controls += `<div class="section-label">Waiting to join</div>` + pending.map(p => `<div class="person"><div class="person-top"><div class="nm"><span>${esc(p.name)}</span></div><div class="icons"><button class="btn sm primary" data-admit="${p.id}">Let in</button><button class="btn sm" data-deny="${p.id}">Deny</button></div></div></div>`).join('');
   }
   const guests = here.filter(p => p.role !== 'host');
-  html += `<div class="section-label"><span>Here now · ${here.length}</span>${isHost ? `<button class="btn sm ${S.settings.locked ? 'primary' : ''}" data-lock>${S.settings.locked ? 'Room locked · unlock' : 'Lock room'}</button>` : ''}</div>`;
+  html += `<div class="section-label"><span>Here now · ${here.length}</span></div>`;
   if (isHost && guests.length > 1) {
-    html += `<div class="bulk"><button class="btn sm" data-all="playback" data-v="1">Everyone can control</button><button class="btn sm" data-all="playback" data-v="0">Only I control</button></div>`;
+    controls += `<div class="bulk"><button class="btn sm" data-all="playback" data-v="1">Everyone can control</button><button class="btn sm" data-all="playback" data-v="0">Only I control</button></div>`;
   }
   for (const p of here) {
     const me = p.id === clientId;
@@ -332,19 +586,20 @@ function renderPeople() {
       if (need && p.mbps > 0.3 && p.mbps < need * 0.85) why = `Their internet can't keep up with this movie. Open the movie in your Library, hit Options, and pick a lower picture quality.`;
       else if (phone) why = `Their ${esc(st.dev)} keeps running out of video. Phones and tablets struggle with large files. Open the movie in your Library, hit Options, and pick a lower picture quality.`;
       else why = `They keep running out of video even though the speed looks fine. Ask them to close other tabs and downloads, or prepare the movie at a lower picture quality from your Library (Options).`;
-      if (st.noWait) why += ' The room no longer pauses for them; they catch up on their own.';
     }
+    if (st.noWait) why += (why ? ' ' : '') + 'The room is temporarily letting this viewer catch up on their own.';
     const drift = isHost && p.role !== 'host' ? `${sub.length ? '<span data-drift-sep hidden>·</span>' : ''}<span data-drift="${esc(p.id)}" hidden></span>` : '';
     html += `<div class="person" data-id="${p.id}"><div class="person-top">${avatar(p.name)}
       <div style="min-width:0"><div class="nm"><span>${esc(p.name)}${me ? ' (you)' : ''}</span>${p.role === 'host' ? '<span class="host-tag">HOST</span>' : ''}</div>
       ${sub.length || drift ? `<div class="sub">${sub.join('<span>·</span>')}${drift}</div>` : ''}
       ${why ? `<div class="sub why">${why}</div>` : ''}
       ${isHost && p.ip ? `<div class="sub" title="The internet address this person is connecting from">from ${esc(p.ip)}</div>` : ''}</div>
-      <div class="icons">${p.media?.cam ? icon('cam', 'on') : ''}${p.media?.mic ? icon('mic', 'on') : ''}${me ? `<button class="btn sm ghost" data-rename>Rename</button>` : ''}</div></div>`;
+      <div class="icons">${p.media?.cam ? icon('cam', 'on') : ''}${p.media?.mic ? icon('mic', 'on') : ''}${me && !isHost ? `<button class="btn sm ghost" data-rename>Rename</button>` : ''}</div></div>`;
     if (isHost && p.role !== 'host') {
       const perm = (k, label) => `<label class="perm"><input type="checkbox" class="switch" data-perm="${k}" data-client="${p.id}" ${p.perms?.[k] ? 'checked' : ''}>${label}</label>`;
-      html += `<div class="perm-grid">${perm('playback', 'Control')}${perm('chat', 'Chat')}${perm('react', 'React')}${perm('camera', 'Cam & mic')}</div>
-        <div class="person-actions"><button class="btn sm danger-ghost" data-kick="${p.id}">Remove</button></div>`;
+      controls += `<div class="person" data-controls-for="${p.id}"><div class="nm"><span>${esc(p.name)}</span></div>
+        <div class="perm-grid">${perm('playback', 'Control')}${perm('chat', 'Chat')}${perm('react', 'React')}${perm('camera', 'Cam & mic')}</div>
+        <div class="person-actions"><button class="btn sm danger-ghost" data-kick="${p.id}">Remove</button></div></div>`;
     }
     html += '</div>';
   }
@@ -355,8 +610,10 @@ function renderPeople() {
     if (!S.perms.camera) mine.push('camera');
     if (mine.length) html += `<p class="fine" style="margin-top:12px">The host has turned off: ${mine.join(', ')}.${!S.perms.playback ? ' <button class="btn sm" data-request>Ask for control</button>' : ''}</p>`;
   }
-  if (isHost && !guests.length) html += `<p class="fine" style="margin-top:12px">No one else is here yet. <button class="btn sm" data-invite>Invite people</button></p>`;
+  if (isHost && !guests.length) html += `<p class="fine" style="margin-top:12px">No one else is here yet.</p>`;
+  if (isHost) controls += `<div class="row" style="margin-top:12px"><button class="btn sm" data-invite>Invite people</button></div>`;
   setHtml(el, html);
+  setHtml($('#peopleHostControls'), controls);
   renderPeopleDrift();
 }
 
@@ -415,7 +672,7 @@ function renderObservatory() {
     <div class="section-label">Room timeline</div><div class="obs-timeline"><span></span>${markers}</div>${recent ? `<ul class="obs-events">${recent}</ul>` : '<p class="fine">No stalls. The room has been steady.</p>'}
     <p class="obs-privacy">Live only · metrics stay in memory and are erased when the room closes.</p>`);
 }
-$('#peopleList').addEventListener('click', e => {
+$('#peoplePanel').addEventListener('click', e => {
   const t = e.target;
   if (t.matches('[data-admit]')) conn.send({ type: 'admit', clientId: t.dataset.admit });
   else if (t.matches('[data-deny]')) conn.send({ type: 'deny', clientId: t.dataset.deny });
@@ -430,7 +687,7 @@ $('#peopleList').addEventListener('click', e => {
   else if (t.matches('[data-invite]')) openInvite();
   else if (t.matches('[data-lock]')) conn.send({ type: 'settings', settings: { locked: !S.settings.locked } });
 });
-$('#peopleList').addEventListener('change', e => {
+$('#peoplePanel').addEventListener('change', e => {
   const t = e.target;
   if (t.matches('[data-perm]')) conn.send({ type: 'set-perm', clientId: t.dataset.client, perm: t.dataset.perm, value: t.checked });
 });
@@ -441,16 +698,17 @@ function partyPanelWidth() {
   return Math.round(Math.max(280, Math.min(520, width)));
 }
 async function togglePip(opts = {}) {
+  if (S.pipWin) { if (!opts.keep) S.pipWin.close(); return; }
   if (theaterSvc()) {
     theaterPost({ wpTheater: 'pip', action: opts.keep || !S.theaterPip ? 'open' : 'close', width: partyPanelWidth() });
     return;
   }
-  if (S.pipWin) { if (!opts.keep) S.pipWin.close(); return; }
   if (!canPip()) { if (!opts.quiet) toast('The pop-out party needs Chrome, Edge or Brave on a computer.', { timeout: 4000 }); return; }
   try {
     S.pipWin = await window.documentPictureInPicture.requestWindow({ width: partyPanelWidth(), height: 520, preferInitialWindowPlacement: true });
   } catch (e) { if (!opts.quiet) toast('Could not open the pop-out party.', { kind: 'error' }); S.pipWin = null; return; }
   const doc = S.pipWin.document;
+  for (const type of ['pointerdown', 'keydown']) doc.addEventListener(type, retryPeerAudio, { capture: true });
   for (const ss of [...document.styleSheets]) {
     try { const st = doc.createElement('style'); st.textContent = [...ss.cssRules].map(r => r.cssText).join('\n'); doc.head.appendChild(st); } catch { /* cross-origin sheet */ }
   }
@@ -459,10 +717,9 @@ async function togglePip(opts = {}) {
   doc.documentElement.dataset.theme = document.documentElement.dataset.theme;
   doc.body.className = 'pip-body';
   doc.title = 'Watch Party';
-  const cams = $('#cams');
-  doc.body.appendChild(cams);
+  doc.body.appendChild(cameraBox);
   placeTiles();
-  cams.querySelectorAll('video').forEach(v => v.play().catch(() => {}));
+  cameraBox.querySelectorAll('video').forEach(v => v.play().catch(() => {}));
   doc.body.insertAdjacentHTML('beforeend', `
     <div class="pop-note" id="popNote" hidden></div>
     <div class="pop-ctrl">
@@ -471,6 +728,7 @@ async function togglePip(opts = {}) {
       <button class="ctrl" data-pop="fwd" title="Forward 10 s" aria-label="Forward 10 seconds">${icon('fwd10')}</button>
       <span class="pop-reacts" id="popReacts"></span>
       <button class="ctrl" data-pop="cam" title="Camera" aria-label="Camera">${icon('cam-off')}</button>
+      <button class="ctrl" data-pop="mic" title="Microphone" aria-label="Microphone">${icon('mic-off')}</button>
       <span class="time" id="popTime"></span>
     </div>
     <div class="pop-chat" id="popChat"></div>
@@ -485,10 +743,12 @@ async function togglePip(opts = {}) {
     else if (b.dataset.pop === 'back') seekBy(-10);
     else if (b.dataset.pop === 'fwd') seekBy(10);
     else if (b.dataset.pop === 'cam') $('#camBtn').click();
+    else if (b.dataset.pop === 'mic') $('#micBtn').click();
   });
   doc.getElementById('popForm').addEventListener('submit', e => { e.preventDefault(); sendChat(doc.getElementById('popInput')); });
+  WpEmoji.createDraft(doc.getElementById('popInput'), { onError: message => toast(message, { kind: 'error' }) });
   doc.addEventListener('keydown', e => {
-    if (e.target.closest('input')) return;
+    if (e.target.closest('input, textarea, select, button, [contenteditable]')) return;
     if (e.key === ' ') { e.preventDefault(); togglePlay(); }
     else if (e.key === 'ArrowLeft') seekBy(-10);
     else if (e.key === 'ArrowRight') seekBy(10);
@@ -496,11 +756,9 @@ async function togglePip(opts = {}) {
   $('#pipBtn').classList.add('live');
   popRender(true);
   S.pipWin.addEventListener('pagehide', () => {
-    stage.appendChild(cams);
-    cams.querySelectorAll('video').forEach(v => v.play().catch(() => {}));
     S.pipWin = null;
     $('#pipBtn').classList.remove('live');
-    placeTiles();
+    placeCameraGallery();
   });
 }
 let popChatKey = '';
@@ -514,8 +772,7 @@ function popRender(force) {
   const tb = doc.querySelector('[data-pop="toggle"]');
   const want = playing ? 'pause' : 'play';
   if (tb.dataset.icon !== want) { tb.dataset.icon = want; tb.innerHTML = icon(want); }
-  const cb = doc.querySelector('[data-pop="cam"]');
-  cb.classList.toggle('on', !!S.cam);
+  renderPopoutMediaButtons();
   const note = doc.getElementById('popNote');
   let n = '';
   if (S.state && S.state.waiting) { const who = (S.state.waitingFor || []).filter(x => x !== S.me?.name); n = who.length ? `Waiting for ${who.join(', ')}…` : 'Getting everyone in sync…'; }
@@ -532,4 +789,4 @@ function popRender(force) {
 setInterval(() => popRender(false), 500);
 $('#pipBtn').addEventListener('click', () => togglePip());
 
-export { addChat, buildReactions, notificationCenter, openQuickChat, placeTiles, renderBookmarks, renderCams, renderObservatory, renderPeople, renderPeopleDrift, scheduleReaction, sendReaction, setTab, stopLocal, toast, togglePip };
+export { addChat, buildReactions, cancelLocalMediaRequests, getPeerAudio, notificationCenter, openQuickChat, placeCameraGallery, renderBookmarks, renderCams, renderLocalMediaButtons, renderObservatory, renderPeerAudio, renderPeople, renderPeopleDrift, scheduleReaction, sendReaction, setTab, stopLocal, toast, togglePip };
