@@ -3,6 +3,34 @@
 (() => {
   if (window.__wpNetflix) return;
   window.__wpNetflix = true;
+  function protectSideChat(theaterOrigin) {
+    let sideChatFocused = false;
+    const notify = action => window.parent.postMessage({ wpTheater: action }, theaterOrigin);
+    const focus = HTMLElement.prototype.focus;
+    // Netflix calls focus() as its controls fade, which can move the keyboard
+    // from a sibling iframe. Only suppress on the player page; the profile picker
+    // and PIN gate need focus() to navigate between profiles.
+    HTMLElement.prototype.focus = function (...args) {
+      if (!sideChatFocused || !/^\/watch\/\d+/.test(location.pathname)) return Reflect.apply(focus, this, args);
+    };
+    window.addEventListener('message', e => {
+      if (e.source === window.parent && e.origin === theaterOrigin && e.data?.wpTheater === 'side-chat-focus') {
+        sideChatFocused = e.data.active === true;
+      }
+    });
+    const releaseForInput = e => {
+      if (!e.isTrusted || !sideChatFocused) return;
+      sideChatFocused = false;
+      notify('player-interaction');
+    };
+    window.addEventListener('pointerdown', releaseForInput, true);
+    window.addEventListener('keydown', releaseForInput, true);
+    window.addEventListener('focus', () => { if (sideChatFocused) notify('player-focus'); });
+    notify('player-focus-ready');
+  }
+  const theaterOrigin = location.ancestorOrigins?.[0];
+  if (window.parent !== window && /^chrome-extension:\/\/[a-p]{32}$/.test(theaterOrigin || '')) protectSideChat(theaterOrigin);
+
   function player() {
     try {
       const vp = window.netflix.appContext.state.playerApp.getAPI().videoPlayer;
