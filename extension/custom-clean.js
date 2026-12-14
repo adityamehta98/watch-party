@@ -128,8 +128,19 @@
     setTimeout(() => removeEventListener('click', swallow, true), 600);
   }, true);
   let queued = false;
-  const soon = () => { if (!queued) { queued = true; setTimeout(() => { queued = false; try { sweep(); } catch { /* page busy */ } }, 400); } };
-  try { new MutationObserver(soon).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] }); } catch { /* no document */ }
-  setInterval(soon, 1000);
+  const soon = () => {
+    if (queued || document.visibilityState === 'hidden') return;
+    queued = true;
+    setTimeout(() => {
+      queued = false;
+      if (document.visibilityState !== 'hidden') try { sweep(); } catch { /* page busy */ }
+    }, 400);
+  };
+  try {
+    new MutationObserver(records => {
+      if (records.some(({ target }) => !hidden.has(target) && target !== style)) soon();
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'src', 'hidden'] });
+  } catch { setInterval(soon, 1000); }
+  for (const event of ['resize', 'scroll', 'playing', 'visibilitychange']) addEventListener(event, soon, { passive: true, capture: true });
   soon();
 })();

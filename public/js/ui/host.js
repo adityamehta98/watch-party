@@ -50,7 +50,7 @@ function netSummary(i) {
   const n = i.network || {};
   const port = n.port;
   const t = n.tailscale;
-  if (t && t.funnel && t.funnel.inUse) return { tone: 'ok', text: 'Using the public link through Tailscale. Anyone with the link can connect, no Tailscale needed. Webcams don\'t work over it.' };
+  if (t && t.funnel && t.funnel.inUse) return { tone: 'ok', text: 'Using the public link through Tailscale. Anyone with the link can connect, no Tailscale needed. Cameras and microphones use this same connection.' };
   if (t && t.inUse) return { tone: 'ok', text: `Using your private Tailscale link${t.trusted ? ' (trusted certificate, no browser warning)' : ''}. Only people you've shared this PC with in Tailscale can connect.` };
   switch (n.status) {
     case 'searching': return { tone: 'wait', text: 'Asking your router to open a port…' };
@@ -63,22 +63,8 @@ function netSummary(i) {
   }
 }
 
-function webcamBox(w) {
-  const cf = w.cloudflare;
-  const how = w.direct
-    ? `Webcams connect <b>browser to browser</b> (needed for the public link). Everyone in the room can see each other's internet address, so only invite people you know. If someone's camera never appears, add a Cloudflare relay below.`
-    : `Webcams go through <b>this PC's own relay</b>: nobody sees anyone else's internet address. This needs friends to reach your PC directly or through Tailscale; with the public link on, webcams switch to browser to browser by themselves.`;
-  return `<div class="fix" style="margin-top:10px"><b>Webcams</b><p class="fine">${how}</p>
-    <label class="field inline"><span>How webcams connect</span><select id="webcamMode">
-      <option value="auto" ${w.mode === 'auto' ? 'selected' : ''}>Automatic (recommended)</option>
-      <option value="relay" ${w.mode === 'relay' ? 'selected' : ''}>Only through this PC</option>
-      <option value="direct" ${w.mode === 'direct' ? 'selected' : ''}>Always browser to browser</option></select></label>
-    <details style="margin-top:6px"${cf && !cf.ok ? ' open' : ''}><summary class="fine">Cameras won't connect over the public link? Add a Cloudflare relay${cf ? (cf.ok ? ' (on)' : ' (not working)') : ''}</summary>
-      <p class="fine">Some networks (phone carriers, apartment internet) block direct connections. A relay always works. Cloudflare's costs about $0.05 per GB (roughly 2 cents per hour for two cameras). In the Cloudflare dashboard open <b>Realtime → TURN Server</b>, create a key, and paste its ID and token here.</p>
-      <div class="copy-row"><input id="cfKeyId" placeholder="TURN key ID" value="${esc(cf ? cf.keyId : '')}" spellcheck="false"><input id="cfToken" placeholder="API token" type="password" spellcheck="false"></div>
-      <div class="row" style="margin-top:6px"><button class="btn sm primary" type="button" id="cfSave">Save relay</button>${cf ? '<button class="btn sm" type="button" id="cfRemove">Remove</button>' : ''}</div>
-      ${cf && cf.error ? `<p class="fine bad">${esc(cf.error)}</p>` : cf && cf.ok ? '<p class="fine good">Relay is working.</p>' : ''}
-    </details></div>`;
+function webcamBox() {
+  return '<div class="fix" style="margin-top:10px"><b>Cameras &amp; microphones</b><p class="fine">Shared through this room\'s secure connection, including the public link. No separate relay setup is needed. Media is forwarded live and is not saved.</p></div>';
 }
 
 function tailscaleBox(t) {
@@ -91,7 +77,7 @@ function tailscaleBox(t) {
   else if (!t.name) cert = `<p class="fine">Tailscale's tool was found (<code>${esc(t.appPath || '')}</code>) but it didn't give this PC's name. ${esc(t.statusError || 'Is Tailscale signed in?')} Once that's fixed, restart Watch Party.</p>`;
   let funnel = '';
   if (t.app && t.name) {
-    funnel = `<label class="switch-row" style="margin-top:8px"><span><b>Public link for anyone</b><small>Friends don't need Tailscale. Tailscale relays the traffic (TCP only): webcams won't work, and speed is limited by Tailscale, so a "Compress for streaming" copy works best. Needs "HTTPS Certificates" and "Funnel" enabled for your Tailscale account.</small></span><input type="checkbox" class="switch" id="publicLinkSwitch" ${f.wanted ? 'checked' : ''} ${f.busy ? 'disabled' : ''}></label>`;
+    funnel = `<label class="switch-row" style="margin-top:8px"><span><b>Public link for anyone</b><small>Friends don't need Tailscale. The public link carries playback, chat, cameras and microphones. Speed is limited by Tailscale, so a "Compress for streaming" copy works best. Needs "HTTPS Certificates" and "Funnel" enabled for your Tailscale account.</small></span><input type="checkbox" class="switch" id="publicLinkSwitch" ${f.wanted ? 'checked' : ''} ${f.busy ? 'disabled' : ''}></label>`;
     if (f.wanted && f.on) funnel += `<p class="fine good">Public link is on: <code>${esc(f.url)}</code></p>`;
     else if (f.wanted && f.error) funnel += `<div class="fix"><b>One more step:</b> ${esc(f.error)}${f.enableLink ? `<div class="row" style="margin-top:8px"><a class="btn sm primary" href="${esc(f.enableLink)}" target="_blank" rel="noopener">Allow public links in Tailscale</a></div><span class="fine">Sign in if asked and click <b>Enable</b>. Watch Party notices within about 15 seconds and switches the invite to the public link by itself.</span>` : ''}</div>`;
   }
@@ -125,7 +111,7 @@ function renderInvite() {
   }
   if (url) {
     const r = n.reachable === 'yes' ? ' Checked: the port is open.' : n.reachable === 'checking' ? ' Checking the link…' : '';
-    st.innerHTML = `${esc(sum.tone === 'ok' ? sum.text : 'Link ready.')}${r} This link stops working when you close Watch Party. You get a new one each time you start it.`;
+    st.innerHTML = `${esc(sum.tone === 'ok' ? sum.text : 'Link ready.')}${r} Guests can reopen this link when you start sharing again, as long as your address and invite key stay the same.`;
   } else if (searching) st.textContent = sum.text;
   else st.innerHTML = `${esc(sum.text)} <button class="btn sm" type="button" data-goto-net>How to fix</button>`;
   $('#copyInvite').disabled = !url;
@@ -168,8 +154,18 @@ function openInvite() {
 $('#inviteBtn').addEventListener('click', openInvite);
 $('#emptyInvite').addEventListener('click', openInvite);
 $('#copyInvite').addEventListener('click', async () => {
-  const v = $('#inviteUrl').value;
-  try { await navigator.clipboard.writeText(v); } catch { $('#inviteUrl').select(); document.execCommand('copy'); }
+  const input = $('#inviteUrl');
+  if (!input.value) return;
+  try { await navigator.clipboard.writeText(input.value); }
+  catch {
+    input.select();
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch { /* browser may block clipboard access */ }
+    if (!copied) {
+      toast('The browser blocked copying. The invite link is selected so you can copy it manually.', { kind: 'error' });
+      return;
+    }
+  }
   $('#copyInvite').innerHTML = `${icon('copy')}Copied`;
   setTimeout(() => { $('#copyInvite').innerHTML = `${icon('copy')}Copy`; }, 1600);
 });
@@ -200,6 +196,15 @@ function renderSettings() {
   const i = S.info;
   const box = $('#netBox');
   if (!i || !box) return;
+  const upnp = $('#upnpEnabled'), adapter = $('#upnpInterface');
+  upnp.checked = !!i.network?.upnpEnabled;
+  $('#upnpInterfaceRow').hidden = !upnp.checked;
+  adapter.innerHTML = '<option value="">All available IPv4 adapters</option>' + (i.network?.interfaces || [])
+    .map(item => `<option value="${esc(item.address)}">${esc(item.name)} (${esc(item.address)})</option>`).join('');
+  if (i.network?.upnpInterface && ![...adapter.options].some(option => option.value === i.network.upnpInterface)) {
+    adapter.add(new Option(`Unavailable (${i.network.upnpInterface})`, i.network.upnpInterface));
+  }
+  adapter.value = i.network?.upnpInterface || '';
   if (i.server && !['starting', 'running'].includes(i.server.status)) {
     box.innerHTML = '<p class="fine">Private player. Open People and choose Start server to enable guest links and connection settings.</p>';
     return;
@@ -218,7 +223,7 @@ function renderSettings() {
         <b>To fix it once, in your router's settings:</b>
         <ol>
           <li>Open your router's admin page (often <code>192.168.0.1</code> or <code>192.168.1.1</code>, or your provider's app, like Cox Panoramic WiFi).</li>
-          <li>Either turn on <b>UPnP</b> and click <b>Try again</b> below, or add a <b>port forward</b>: port <b>${n.port}</b>, <b>TCP and UDP</b>, to this PC${n.localIp ? ` (<code>${esc(n.localIp)}</code>)` : ''}.</li>
+          <li>Either turn on <b>UPnP</b> and click <b>Try again</b> below, or add a <b>port forward</b>: port <b>${n.port}</b>, <b>TCP</b>, to this PC${n.localIp ? ` (<code>${esc(n.localIp)}</code>)` : ''}.</li>
           <li>Enter your public IP address below (your router's status page shows it).</li>
         </ol>
       </div>` : ''}
@@ -240,7 +245,7 @@ function renderSettings() {
       <span class="copy-row"><input id="publicHostInput" placeholder="${esc(n.externalIp && n.status === 'mapped' ? n.externalIp : 'e.g. 68.2.10.45')}" spellcheck="false"><button class="btn sm" type="button" id="lookupIp">Look up</button></span></label>
     <div class="row"><button class="btn sm" type="button" id="netRetry">${icon('refresh')}Try router again</button></div>
     ${(i.blocked || []).length ? `<div class="fix"><b>Blocked internet addresses (${i.blocked.length}):</b> ${i.blocked.map(b => `<code>${esc(b.ip)}</code>`).join(' ')}<br>These tried wrong links too many times and are blocked for an hour. <button class="btn sm" type="button" id="unblockAll">Unblock all</button></div>` : ''}
-    <p class="fine">Webcam relay: ${n.webcamRelay ? `running on this PC (UDP ${n.udpExternal || n.port})` : 'not running'} · Encoder for "Compress for streaming": <b>${esc(i.encoderLabel || 'checking…')}</b></p>`;
+    <p class="fine">Camera sharing: ${n.webcamRelay ? 'running through the room connection' : 'not running'} · Encoder for "Compress for streaming": <b>${esc(i.encoderLabel || 'checking…')}</b></p>`;
   const ph2 = $('#publicHostInput');
   ph2.value = n.publicHost || '';
   if (focused) ph2.focus();
@@ -253,18 +258,6 @@ function renderSettings() {
       renderSettings(); renderInvite();
     } catch (e) { toast(e.message, { kind: 'error', timeout: 6000 }); }
   });
-  const wm = $('#webcamMode');
-  if (wm) wm.addEventListener('change', async () => { S.info = await api('/api/settings', { method: 'POST', body: JSON.stringify({ webcamMode: wm.value }) }); renderSettings(); });
-  const cfs = $('#cfSave');
-  if (cfs) cfs.addEventListener('click', async () => {
-    const keyId = $('#cfKeyId').value.trim(), token = $('#cfToken').value.trim();
-    if (!keyId || !token) { toast('Paste both the key ID and the token.', { timeout: 3000 }); return; }
-    cfs.disabled = true;
-    S.info = await api('/api/settings', { method: 'POST', body: JSON.stringify({ cloudflareTurn: { keyId, token } }) }).catch(e => { toast(e.message, { kind: 'error' }); return S.info; });
-    renderSettings();
-  });
-  const cfr = $('#cfRemove');
-  if (cfr) cfr.addEventListener('click', async () => { S.info = await api('/api/settings', { method: 'POST', body: JSON.stringify({ cloudflareTurn: null }) }); renderSettings(); });
   const pl = $('#publicLinkSwitch');
   if (pl) pl.addEventListener('change', async () => {
     pl.disabled = true;
@@ -276,6 +269,14 @@ function renderSettings() {
   if (ub) ub.addEventListener('click', async () => { S.info = await api('/api/unblock', { method: 'POST', body: '{}' }); renderSettings(); });
   $('#netRetry').addEventListener('click', async () => { await api('/api/network/retry', { method: 'POST' }); toast('Asking the router again…', { timeout: 2000 }); setTimeout(refreshInfo, 500); });
 }
+
+for (const [id, field] of [['#upnpEnabled', 'upnp'], ['#upnpInterface', 'upnpInterface']]) $(id).addEventListener('change', async event => {
+  const input = event.currentTarget;
+  const value = field === 'upnp' ? input.checked : input.value;
+  try { S.info = await api('/api/settings', { method: 'POST', body: JSON.stringify({ [field]: value }) }); }
+  catch (error) { toast(error.message, { kind: 'error' }); }
+  renderSettings();
+});
 for (const el of $$('[data-setting]')) el.addEventListener('change', () => conn.send({ type: 'settings', settings: { [el.dataset.setting]: el.checked } }));
 for (const el of $$('[data-default]')) el.addEventListener('change', () => conn.send({ type: 'settings', settings: { defaults: { [el.dataset.default]: el.checked } } }));
 $('#maxGuestsInput').addEventListener('change', e => conn.send({ type: 'settings', settings: { maxGuests: +e.target.value || 8 } }));
@@ -406,7 +407,7 @@ function prepFormHtml(it) {
   const imgSubs = i.subs.filter(s => !s.text).length;
   const quality = compress ? (target >= 25 ? 'high' : target >= 16 ? 'standard' : 'light') : 'original';
   const qualityNote = {
-    original: must ? 'Shown exactly as it is on your disk. No re-encoding.' : 'Shown exactly as it is on your disk.',
+    original: must ? 'Keeps the original resolution and prepares a browser-compatible picture.' : 'Keeps the original picture without re-encoding.',
     light:    'Smallest file. Best when friends have slow internet.',
     standard: 'Great balance of quality and speed. Recommended.',
     high:     'Looks closest to the original. Needs faster internet.',
@@ -423,6 +424,7 @@ function prepFormHtml(it) {
       <label><input type="radio" name="vm-${it.id}" data-o="quality" value="high" ${quality === 'high' ? 'checked' : ''}>High</label></div>
       <div class="hint" style="margin-top:6px">${qualityNote[quality]}</div></div>
     <label class="check-row"><input type="checkbox" data-o="hls" ${hls ? 'checked' : ''}><span><b>Start sooner for everyone</b>${appleHere ? ' · a phone or tablet is here' : ''}<br>Everyone can begin watching after the opening is ready, instead of waiting for the whole file.</span></label>
+    ${i.video.codec === 'hevc' ? `<label class="check-row"><input type="checkbox" data-o="compatible" ${o.compatible ? 'checked' : ''}><span><b>H.264 compatibility copy</b><br>Only needed if a viewer cannot play HEVC. Converts the video and takes longer. Leave off to preserve the original picture and prepare quickly.</span></label>` : ''}
     <div class="hint">${textSubs ? `${textSubs} subtitle track${textSubs > 1 ? 's' : ''} will be included.` : 'No subtitles found in this file.'}${imgSubs ? ` ${imgSubs} picture-based subtitle track${imgSubs > 1 ? 's' : ''} can't be shown in browsers.` : ''}</div>
     <div class="hint">The prepared copy is cleaned up when Watch Party closes, so it doesn't fill your disk.</div>
     <div class="row end" style="margin-top:0"><button class="btn sm" data-act="closeprep" data-id="${it.id}">Cancel</button><button class="btn sm primary" data-act="prepare" data-id="${it.id}">Start</button></div>
@@ -473,7 +475,7 @@ function renderLibrary() {
         if (!S.prepOpen.has(it.id)) acts += `<button class="btn sm ghost" data-act="openprep" data-id="${it.id}">Options</button>`;
         if (isHost && it.prepared && it.prepared.mode !== 'subs' && !current) acts += `<button class="btn sm ghost" data-act="unprep" data-id="${it.id}" title="Delete the prepared copy to free up ${esc(it.prepared.sizeLabel)}">Delete copy</button>`;
         if (it.prepared && it.prepared.mode !== 'subs') status = status || (it.prepared.mode === 'hls'
-          ? `<div class="fine">Ready for every device · ${esc(it.prepared.sizeLabel)}</div>`
+          ? `<div class="fine">Stream ready · ${esc(it.prepared.sizeLabel)}</div>`
           : `<div class="fine">Ready to play · ${esc(it.prepared.sizeLabel)}${it.prepared.compressed ? ' · smaller for streaming' : ''}</div>`);
       } else if (plan.mode === 'unsupported') {
         if (plan.reasons.length) tags.push(aggregatedPrepTag(plan.reasons, true));
@@ -549,7 +551,7 @@ $('#libList').addEventListener('change', e => {
     o.compress = q !== 'original';
     o.targetMbps = QUALITY_MBPS[q] || 0;
   }
-  else if (k === 'hls') o.hls = e.target.checked;
+  else if (k === 'hls' || k === 'compatible') o[k] = e.target.checked;
   else if (k === 'audioIndex' || k === 'targetMbps') o[k] = +e.target.value;
   else if (k) o[k] = e.target.value;
   S.prepOpts.set(id, o);

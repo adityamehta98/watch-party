@@ -14,11 +14,13 @@ export class StageFullscreen {
   }
 
   get pageMode() { return this.stage.classList.contains('page-fullscreen'); }
-  get active() {
-    return this.pageMode || this.document.fullscreenElement === this.stage || this.document.webkitFullscreenElement === this.stage;
+  get nativeActive() {
+    return this.document.fullscreenElement === this.stage || this.document.webkitFullscreenElement === this.stage;
   }
+  get active() { return this.pageMode || this.nativeActive; }
 
   update() {
+    if (this.nativeActive) this.stage.classList.remove('page-fullscreen');
     this.stage.classList.toggle('is-fs', this.active);
     this.onChange(this.active);
   }
@@ -49,7 +51,7 @@ export class StageFullscreen {
         this.document.removeEventListener('webkitfullscreenchange', changed);
         resolve(success);
       };
-      const changed = () => { if (this.active) finish(true); };
+      const changed = () => { if (this.nativeActive) finish(true); };
       const timer = setTimeout(() => finish(false), 1500);
       this.document.addEventListener('fullscreenchange', changed);
       this.document.addEventListener('webkitfullscreenchange', changed);

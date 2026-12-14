@@ -20,7 +20,7 @@
     const targets = new Map();
     for (const el of document.querySelectorAll('a[href], [role="link"], [role="button"][aria-label], .title-card .slider-refocus')) {
       const card = el.closest('.title-card-container, [data-video-id], [data-videoid]') || el;
-      if (!visible(el) || (!matches(el, title) && !matches(card, title))) continue;
+      if ((!matches(el, title) && (card === el || !matches(card, title))) || !visible(el)) continue;
       if (/trailer|teaser|rent|buy|purchase|subscribe|trial|restart/i.test(el.getAttribute('aria-label') || '')) continue;
       const year = /\b(?:19|20)\d{2}\b/.exec(card.getAttribute('data-year') || card.textContent || '')?.[0];
       if (intent.meta?.year && year && String(intent.meta.year) !== year) continue;
@@ -71,6 +71,14 @@
   let history = null, saved = null, selectedId = '', seekAt = 0, playAt = 0, lastSaved = 0, readyAt = 0;
   let restored = false, unavailable = false, notified = false, verifiedAsset = '', nativeResume = false, wasSigningIn = false;
   let initialized = false, trackAfter = 0;
+  let reportedPhase = '';
+  const launchProgress = stage => {
+    if (reportedPhase === stage || intent?.launch === false) return;
+    reportedPhase = stage;
+    chrome.runtime.sendMessage({ wp: 'catalog-launch-progress', id: intent.id, stage }).catch(() => {
+      if (reportedPhase === stage) reportedPhase = '';
+    });
+  };
   const detailPlayer = service === 'prime' || service === 'appletv';
   function remember(next) {
     phase = next;
@@ -138,7 +146,7 @@
     if (!e.isTrusted || !intent || signingIn()) return;
     // Play, pause, timeline and login interactions must not cancel history or a blocked autoplay recovery.
     const target = e.target?.closest?.('.title-card, .title-card-container, a[href*="/title/"], a[href*="jbv="]');
-    if (target && phase !== 'done') { cancelled = intent.id; remember('cancelled'); window.__wpCatalogRestoring = false; }
+    if (target && phase !== 'done') { cancelled = intent.id; remember('cancelled'); launchProgress('manual'); window.__wpCatalogRestoring = false; }
   }, true);
   async function tick() {
     if (busy) return;
@@ -153,6 +161,7 @@
       }
       if (intent?.id !== request.id) {
         intent = request; selectedId = ''; restored = false; verifiedAsset = ''; nativeResume = false; phase = restore(request.id); started = 0; nextAction = 0;
+        reportedPhase = '';
         if (!initialized && phase === 'done' && request.launch !== false) { phase = 'playback'; restored = false; }
         initialized = true; trackAfter = request.launch === false ? Date.now() + 5000 : 0;
         seekAt = playAt = lastSaved = readyAt = 0; unavailable = false; notified = false;
@@ -162,7 +171,7 @@
         catch { unavailable = true; window.__wpCatalogRestoring = false; remember('unmatched'); report('Saved progress could not be read. Open the title manually to avoid resetting your progress.'); return; }
       }
       if (unavailable) return;
-      if (signingIn()) { wasSigningIn = true; started = 0; readyAt = 0; return; }
+      if (signingIn()) { launchProgress('signin'); wasSigningIn = true; started = 0; readyAt = 0; return; }
       const now = Date.now();
       if (wasSigningIn) {
         wasSigningIn = false;
@@ -179,6 +188,7 @@
         return;
       }
       if (phase === 'done' || request.launch === false) { restored = true; window.__wpCatalogRestoring = false; if (v) saveProgress(v); return; }
+      launchProgress(phase === 'playback' || v ? 'loading' : 'search');
       if (v && (phase === 'playback' || saved?.assetId === identity.assetId) && !window.__wpPlaybackAd) {
         window.__wpCatalogRestoring = true;
         if (saved && saved.assetId !== identity.assetId) {
@@ -203,13 +213,13 @@
           else if (now - playAt > 8000) report('Playback needs a click. Press Play inside the streaming service to continue.');
           return;
         }
-        remember('done'); window.__wpCatalogRestoring = false; saveProgress(v, true); return;
+        remember('done'); launchProgress('done'); window.__wpCatalogRestoring = false; saveProgress(v, true); return;
       }
       if (!started) started = now;
-      if (now - started > 60000) {
+      if (now - started >= (phase === 'playback' ? 30000 : 15000)) {
         remember('unmatched');
         window.__wpCatalogRestoring = false;
-        chrome.runtime.sendMessage({ wp: 'catalog-launch-unmatched', id: intent.id }).catch(() => {});
+        report('Could not open the title automatically. Choose the title and press Play or Resume in the service.');
         return;
       }
       if (now < nextAction) return;
@@ -232,6 +242,8 @@
         return;
       }
       if (saved && WPPlayback.asset(saved.url, service)) { selectedId = saved.showId; remember(detailPlayer ? 'details' : 'playback'); location.assign(saved.url); return; }
+      // Search results can be large. The faster loop above is for player readiness.
+      nextAction = now + 1000;
       const target = exactTitle(intent.title);
       if (!target) return;
       const targetUrl = target.getAttribute('href');

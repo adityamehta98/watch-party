@@ -1,16 +1,30 @@
 // Streaming services through the Watch Party Sync extension: setup, updates, the side panel and the in-window theater.
 import { openYouTube } from './browse.js';
-import { noPerm, seekBy, sendCmd, togglePlay } from './controls.js';
+import { changeVolume, noPerm, seekBy, sendCmd, togglePlay } from './controls.js';
 import { $, $$, M, S, api, app, canControl, clientId, conn, esc, fmtTime, isCustom, isHost, isTheater, key, kindOf, localPos, mesh, player, remote, stage, store, ytMedia } from './core.js';
 import { refreshInfoSoon } from './host.js';
-import { placeTiles, sendReaction, setTab, toast, togglePip } from './social.js';
+import { placeCameraGallery, sendReaction, setTab, toast, togglePip } from './social.js';
 import { LATEST_EXT_VERSION, SERVICE_COLORS, SERVICE_HOMES, SERVICE_NAMES, canonicalUrl, extOutdated, isTitlePage, serviceOfUrl } from '../media.js';
 import { PLATFORM } from '../platform.js';
 
 function serviceName(movie) { return (movie && (movie.serviceName || SERVICE_NAMES[movie.service])) || 'the service'; }
+function catalogLaunchStatus(movie) {
+  if (!movie?.browsing || !movie.launchTitle || !remote?.present || remote.access?.allowed === false) return '';
+  const result = S.catalogLaunch?.id === movie.launchId ? S.catalogLaunch : null;
+  if (result?.error) return result.error;
+  const title = movie.launchTitle;
+  return {
+    signin: `Sign in or choose your profile to open “${title}”.`,
+    loading: `Starting “${title}”…`,
+    manual: 'Choose the title and press Play or Resume in the service.',
+    done: '',
+  }[result?.stage] ?? `Finding “${title}” in ${serviceName(movie)}…`;
+}
 function openNetflixInParty() {
-  if (S.movie?.service !== 'netflix' || isTheater || S.netflixExternal || S.netflixTheaterFailed ||
-      !remote?.present || extOutdated(remote.version) || (remote.access?.service === 'netflix' && remote.access.allowed === false)) return;
+  const service = S.movie?.service;
+  if (!(service === 'netflix' || service === 'youtube' && S.movie.kind === 'service') || isTheater || S.netflixExternal || S.netflixTheaterFailed ||
+      !remote?.present || extOutdated(remote.version, service === 'youtube' ? LATEST_EXT_VERSION : undefined) ||
+      (remote.access?.service === service && remote.access.allowed === false)) return;
   enterTheater();
 }
 function openNetflixSeparate() {
@@ -168,7 +182,7 @@ function renderServicePanel() {
       button = installer;
       help = installSteps() + `<p class="fine">Manual fallback: ${zip}. Everyone signs in to ${esc(name)} with their own account.</p>`;
     }
-  } else if (extOutdated(remote.version)) {
+  } else if (extOutdated(remote.version, m.service === 'youtube' ? LATEST_EXT_VERSION : undefined)) {
     status = esc(S.extUpdate?.message || 'Your extension is old. Click below to get the new extension.');
     button = updateButton();
     help = `<p class="fine">${zip} ${setupButton()} <button class="btn sm" type="button" data-svc="extension-page-reload">Reconnect page</button></p>`;
@@ -177,6 +191,9 @@ function renderServicePanel() {
     status = `Watch Party Sync needs site access to connect to ${esc(name)}.`;
     button = setupButton() + '<button class="btn" type="button" data-svc="extension-access">Check again</button>';
     help = `<p class="fine">In the extension’s <b>Site access</b> section, add <code>${esc(remote.access.origin)}</code> to the allowed sites. Then reload the ${esc(name)} page and click <b>Check again</b>. Access to localhost alone does not allow Netflix synchronization.</p>`;
+  } else if (m.service === 'youtube' && S.netflixTheaterFailed) {
+    status = 'YouTube could not open inside Watch Party.';
+    button = '<button class="btn primary" type="button" data-svc="theater">Retry in Watch Party</button>';
   } else if (m.service === 'netflix' && S.netflixTheaterFailed && !S.netflixExternal) {
     status = 'Netflix could not open inside Watch Party.';
     button = '<button class="btn primary" type="button" data-svc="theater">Retry in Watch Party</button><button class="btn" type="button" data-svc="netflix-separate">Open in separate tab</button>';
@@ -187,8 +204,8 @@ function renderServicePanel() {
       : `${esc(hostName)} is watching <b>${esc(m.title && m.title !== name ? m.title : 'something')}</b> on ${esc(name)}. Open it and sign in with <b>your own</b> ${esc(name)} account if it asks. Once the video starts, it follows the room automatically, and the party sits in a panel next to it.`;
     button = isTheater ? '' : `<button class="btn primary" type="button" data-svc="theater">Watch here, in this window</button><button class="btn" type="button" data-svc="open">Open ${esc(name)} in its own tab</button>`;
     help = `<p class="fine">Already have it open in another tab? Just press play there and it links up.</p>`;
-    if (m.service === 'netflix') {
-      if (!isTheater && !S.netflixExternal) status = 'Opening Netflix in Watch Party…';
+    if (m.service === 'netflix' || m.service === 'youtube') {
+      if (!isTheater && !S.netflixExternal) status = `Opening ${esc(name)} in Watch Party…`;
       button = S.netflixExternal ? '<button class="btn" type="button" data-svc="show">Show Netflix tab</button>' : '';
       help = '';
     }
@@ -216,7 +233,8 @@ function renderServicePanel() {
     help += `<p class="fine">${esc(S.extUpdate?.message || 'A newer extension is available. Your current version can keep watching.')} ${updateButton()} ${zip}</p>`;
     if (S.extUpdate?.manual) help += `<div class="row" style="justify-content:center">${installer}</div>` + installSteps();
   }
-  const html = `<div class="svc-card"><div class="svc-name">${esc(name)}</div><h2>${esc(m.title && m.title !== name ? m.title : `Watching on ${name}`)}</h2><p>${status}</p>${button ? `<div class="row" style="justify-content:center">${button}</div>` : ''}${help}</div>`;
+  const catalog = catalogLaunchStatus(m);
+  const html = `<div class="svc-card"><div class="svc-name">${esc(name)}</div><h2>${esc(m.title && m.title !== name ? m.title : `Watching on ${name}`)}</h2>${catalog ? `<p role="status">${esc(catalog)}</p>` : ''}<p>${status}</p>${button ? `<div class="row" style="justify-content:center">${button}</div>` : ''}${help}</div>`;
   if (panel.innerHTML !== html) panel.innerHTML = html;
 }
 async function onServiceAction(e) {
@@ -264,7 +282,8 @@ $('#extensionUpdateBtn').addEventListener('click', () => updateExtension());
 function onRemoteUserAction(m) {
   if (kindOf(S.movie) !== 'service') return;
 
-  if (m.url && canonicalUrl(m.url) !== canonicalUrl(S.movie.url) && !S.movie.browsing && performance.now() - (remote.urlChangedAt || -1e9) < 8000) return;
+  if (m.url && canonicalUrl(m.url) !== canonicalUrl(S.movie.url) && !S.movie.browsing &&
+      (S.movie.service === 'netflix' || performance.now() - (remote.urlChangedAt || -1e9) < 8000)) return;
   if (!canControl()) { toast(isCustom() ? 'Only the host controls this site. Your video follows the host.' : 'Only people the host allows can play, pause or seek. Your tab will follow the room.', { timeout: 3500 }); return; }
   if (remote.st?.ad || !['play', 'pause', 'seek'].includes(m.action)) return;
   const t = Number(m.t);
@@ -280,17 +299,17 @@ function maybeSendMeta() {
   if (!(isHost || (m && m.by && m.by === (S.me && S.me.name))) || !m || kindOf(m) === 'file' || !M.isAdapter) return;
   const title = (M === remote ? remote.st && remote.st.title : ytMedia.ready && ytMedia.p.getVideoData && ytMedia.p.getVideoData().title) || '';
   const duration = M.duration || 0;
-  if (M === remote && (remote.st?.ad || remote.st?.preview)) return;
+  if (M === remote && (remote.st?.ad || remote.st?.preview ||
+      (remote.st?.url && canonicalUrl(remote.st.url) !== canonicalUrl(m.url)))) return;
   const poster = M === remote ? remote.st?.poster || '' : '';
   const key2 = `${m.id}|${title}|${Math.round(duration)}|${poster}`;
   if (!duration && !title) return;
   if (S.metaSent === key2) return;
-  S.metaSent = key2;
-  conn.send({ type: 'movie-meta', id: m.id, title, duration, poster });
+  if (conn.send({ type: 'movie-meta', id: m.id, title, duration, poster })) S.metaSent = key2;
 }
 setInterval(maybeSendMeta, 3000);
 
-const dock = { open: false, timer: null, last: '', pc: null, rtcKey: '', cams: [], pendingIce: [] };
+const dock = { open: false, timer: null, last: '', chatKey: '', pc: null, rtcKey: '', cams: [], pendingIce: [] };
 
 function dockSnapshot() {
   const m = S.movie;
@@ -303,8 +322,8 @@ function dockSnapshot() {
     canControl: canControl(), canChat: isHost || !!S.perms.chat, canReact: isHost || !!S.perms.react, canCam: isHost || !!S.perms.camera,
     reactions: S.reactions || [],
     giphyKey: isHost || S.perms.chat ? S.settings.giphyKey || '' : '',
-    people: peopleHere.map(p => ({ id: p.id, name: p.name, host: p.role === 'host', me: p.id === ownId, cam: !!(p.media && p.media.cam), mic: !!(p.media && p.media.mic) })),
-    chat: S.chatLog.slice(-80),
+    people: peopleHere.map(p => ({ id: p.id, name: p.name, host: p.role === 'host', me: p.id === ownId,
+      cam: !!p.media?.cam, mic: !!p.media?.mic, camVisible: p.id === ownId ? S.cam : !!mesh?.cameraState(p.id) })),
     cams: dock.cams,
     myCam: !!S.cam, myMic: !!S.mic,
     waiting: S.state && S.state.waiting ? (S.state.waitingFor || []).filter(n => n !== S.me?.name) : null,
@@ -319,9 +338,14 @@ function dockPushSoon() {
 function dockPush(force) {
   if (!dock.open || !remote) return;
   const ui = dockSnapshot();
+  const tail = S.chatLog.at(-1);
+  const chatKey = `${S.chatLog.length}:${S.chatLog[0]?.id || ''}:${tail?.id || ''}:${tail?.ts || ''}`;
+  const chatChanged = chatKey !== dock.chatKey;
   const json = JSON.stringify(ui);
-  if (!force && json === dock.last) return;
+  if (!force && !chatChanged && json === dock.last) return;
   dock.last = json;
+  dock.chatKey = chatKey;
+  if (chatChanged || force || extOutdated(remote.version, '1.17.31')) ui.chat = S.chatLog.slice(-80);
   remote.post({ type: 'ui', ui });
 }
 function dockTime() {
@@ -351,6 +375,11 @@ function onDockMessage(m) {
     case 'quality': remote.post({ type: 'quality-settings' }); break;
     case 'toggle': togglePlay(); break;
     case 'seek-by': seekBy(Math.max(-600, Math.min(600, Number(a.by) || 0))); break;
+    case 'volume-to': {
+      const value = Number(a.value);
+      if (Number.isFinite(value)) changeVolume(Math.max(0, Math.min(1, value)) - (M.muted ? 0 : M.volume));
+      break;
+    }
     case 'auto-skipped': if (isHost) toast(String(a.what || 'Skipped').slice(0, 60), { timeout: 2500 }); break;
     case 'seek-to': {
       if (!canControl()) { noPerm('playback'); break; }
@@ -359,7 +388,7 @@ function onDockMessage(m) {
       break;
     }
     case 'chat': {
-      const text = String(a.text || '').trim().slice(0, 500);
+      const text = String(a.text || '').trim().slice(0, 56000);
       if (!text) break;
       if (!(isHost || S.perms.chat)) { noPerm('chat'); break; }
       conn.send({ type: 'chat', text });
@@ -437,7 +466,7 @@ function extProblem(p) {
   if (p.kind === 'quality') { toast('This service controls resolution automatically. Use its playback or data-usage settings for the quality options it supports.', { timeout: 5000 }); return; }
   if (p.kind === 'theater') {
     clearTimeout(enterTheater.timer); enterTheater.timer = null;
-    if (!isTheater && S.movie?.service === 'netflix') { S.netflixTheaterFailed = true; renderServicePanel(); return; }
+    if (!isTheater && ['netflix', 'youtube'].includes(S.movie?.service)) { S.netflixTheaterFailed = true; renderServicePanel(); return; }
   }
   if (p.kind === 'navigation') {
     const actions = isTheater && S.movie?.service === 'netflix' && !S.netflixExternal
@@ -471,18 +500,12 @@ function theaterReport() {
   if (!isTheater) return;
   const show = theaterSvc();
   app.classList.toggle('theater-svc', show);
-  // cameras: in the sidebar while the streaming site covers the movie area
-  const cams = $('#cams');
-  const home = show ? $('#sideCams') : stage;
-  if (cams.parentNode !== home) {
-    if (show) home.appendChild(cams); else stage.insertBefore(cams, $('#chatFloat'));
-    for (const v of cams.querySelectorAll('video')) v.play().catch(() => {});
-    placeTiles();
-  }
+  placeCameraGallery();
   const r = stage.getBoundingClientRect();
   // a window like Invite is open: the streaming site (which sits on top of this page) steps aside so it can be seen
   const cover = !!document.querySelector('dialog[open]');
-  const msg = { wpTheater: 'stage', show, custom: isCustom(), strict: isCustom() && !!S.movie.strict, cover, linked: !!(remote && remote.linked && remote.st), browsing: !!(S.movie && S.movie.browsing), signin: !!(remote && remote.signingIn), transitioning: !!serviceAdvance, current: remote ? canonicalUrl(remote.pageUrl) : '', url: S.movie && S.movie.url, rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } };
+  const msg = { wpTheater: 'stage', show, custom: isCustom(), strict: isCustom() && !!S.movie.strict, cover, linked: !!(remote && remote.linked && remote.st), browsing: !!(S.movie && S.movie.browsing), signin: !!(remote && remote.signingIn), current: remote ? canonicalUrl(remote.pageUrl) : '', url: S.movie && S.movie.url, rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } };
+  msg.catalog = show ? catalogLaunchStatus(S.movie) : '';
   const json = JSON.stringify(msg);
   if (json === theaterLast) return;
   theaterLast = json;
@@ -546,6 +569,13 @@ $('#svcGrid').addEventListener('click', e => {
 }
 
 let followTimer = null, lastFollowUrl = '', followBase = '', pendingFollowUrl = '';
+function resetServiceSync() {
+  clearTimeout(followTimer);
+  followTimer = null;
+  pendingFollowUrl = '';
+  lastFollowUrl = '';
+  S.metaSent = null;
+}
 function maybeFollowTab() {
   if ((!isHost && isCustom()) || !remote || !remote.linked || !remote.st) return;
   const m = S.movie;
@@ -561,6 +591,9 @@ function maybeFollowTab() {
   if (!isTitlePage(pageNow())) return;
 
   if (!isHost && !m.browsing && !reachedTitle) return;
+  // Netflix can autoplay locally when a guest reaches the end. Only the host's
+  // automatic transitions and explicitly selected guest titles move the room.
+  if (!isHost && !m.browsing && m.service === 'netflix' && !st.selectedFrom) return;
   if (m.service === 'custom' ? !!serviceOfUrl(url) : serviceOfUrl(url) !== m.service) return; // wandered off to another site
   pendingFollowUrl = url;
   clearTimeout(followTimer);
@@ -568,65 +601,43 @@ function maybeFollowTab() {
     followTimer = null; pendingFollowUrl = '';
     const current = remote.st;
     if (S.movie?.id !== m.id || !current || !(current.dur > 60) || current.ad || remote.signingIn || canonicalUrl(pageNow()) !== url || (!isHost && isCustom())) return;
-    const advanceFrom = m.service === 'netflix' && canonicalUrl(current.advanceFrom) === canonicalUrl(m.url) ? m.url : '';
-    const msg = { type: 'select-url', url: m.service === 'custom' ? pageNow() : url, follow: true, advanceFrom, title: current.title || '', duration: current.dur || 0, position: remote.currentTime, playing: !current.paused || (!!current.hold && !!S.state && !!S.state.playing) };
+    const selectedNetflixEpisode = m.service === 'netflix' && !!current.selectedFrom;
+    const playing = selectedNetflixEpisode ? current.selectionPlaying !== false
+      : !current.paused || (!!current.hold && !!S.state && !!S.state.playing);
+    const msg = { type: 'select-url', url: m.service === 'custom' ? pageNow() : url, follow: true, previousUrl: m.service === 'netflix' ? m.url : undefined, title: current.title || '', duration: current.dur || 0, position: m.service === 'netflix' ? current.t : remote.currentTime, playing };
+    // Reserve the URL before send so a synchronous room snapshot can clear it.
     lastFollowUrl = url;
-    conn.send(msg);
-  }, 250);
+    if (!conn.send(msg)) lastFollowUrl = '';
+  }, m.service === 'netflix' && st.selectedFrom ? 125 : 250);
 }
 window.addEventListener('message', e => {
   if (e.source !== window || !e.data || e.data.source !== 'wp-ext') return;
 
   if (isHost && conn && e.origin === location.origin) {
     if (e.data.type === 'hello') remote?.post({ type: 'playback-history' });
-    if (e.data.type === 'playback-history' && Array.isArray(e.data.entries)) conn.send({ type: 'playback-import', entries: e.data.entries.slice(0, 500) });
+    if (e.data.type === 'playback-history' && Array.isArray(e.data.entries)) conn.importPlayback(e.data.entries);
   }
 
   const u = e.data.type === 'page' ? e.data.url : e.data.type === 'status' && e.data.st ? e.data.st.url : '';
   if (followBase && u && canonicalUrl(u) !== followBase) followBase = '';
   if (e.data.type === 'status') maybeFollowTab();
-  if (e.data.type === 'status' || e.data.type === 'page') { keepOnTitle(); setTimeout(settleServiceAdvance, 0); }
+  if (e.data.type === 'status' || e.data.type === 'page') keepOnTitle();
 });
 // Guests: when the room's title changes on the service they have open, their tab is taken there.
-let lastMovieUrl = '', serviceAdvance = null;
-function clearServiceAdvance() {
-  if (!serviceAdvance) return;
-  clearTimeout(serviceAdvance.timer);
-  serviceAdvance = null;
-  theaterReportSoon();
-}
-function settleServiceAdvance() {
-  if (!serviceAdvance || canonicalUrl(remote && remote.pageUrl) !== serviceAdvance.to) return false;
-  clearServiceAdvance();
-  return true;
-}
-function tryServiceAdvance(movie, previousUrl) {
-  const from = canonicalUrl(movie && movie.advanceFrom);
-  const to = canonicalUrl(movie && movie.url);
-  if (!remote || !remote.linked || movie.service !== 'netflix' || !from || !to || from === to || from !== canonicalUrl(previousUrl) || canonicalUrl(remote.pageUrl) !== from) return false;
-  clearServiceAdvance();
-  const pending = { from, to, timer: null };
-  serviceAdvance = pending;
-  remote.advance(movie.url);
-  pending.timer = setTimeout(() => {
-    if (serviceAdvance !== pending || settleServiceAdvance()) return;
-    serviceAdvance = null;
-    theaterReportSoon();
-    if (!isTheater || S.netflixExternal) remote.navigate(movie.url);
-  }, 8000);
-  theaterReportSoon();
-  return true;
-}
+let lastMovieUrl = '';
 function bringAlong(movie) {
-  if (!movie || kindOf(movie) !== 'service') { lastMovieUrl = ''; clearServiceAdvance(); return; }
+  if (!movie || kindOf(movie) !== 'service') { lastMovieUrl = ''; return; }
   const prev = lastMovieUrl;
   lastMovieUrl = movie.url;
-  if (prev !== movie.url) { followBase = remote ? canonicalUrl(remote.pageUrl || '') : ''; reachedTitle = false; clearTimeout(followTimer); followTimer = null; pendingFollowUrl = ''; lastFollowUrl = ''; }
+  if (prev !== movie.url) {
+    followBase = remote ? canonicalUrl(remote.pageUrl || '') : '';
+    reachedTitle = false;
+    resetServiceSync();
+  }
 
   if (!remote || !remote.present || movie.browsing) return;
-  if (movie.service === 'netflix' && !isTheater && !S.netflixExternal) return; // loadMovie opens it in Watch Party
+  if (['netflix', 'youtube'].includes(movie.service) && !isTheater && !S.netflixExternal) return; // loadMovie opens it in Watch Party
   if (!prev || prev === movie.url) return;
-  if (tryServiceAdvance(movie, prev)) return;
   if (isTheater && !S.netflixExternal) return; // other title changes are handled by the theater frame
   if (remote.signingIn) return; // they're signing in: keepOnTitle takes them there afterwards
   if (!(remote.linked && canonicalUrl(remote.pageUrl) === canonicalUrl(movie.url))) {
@@ -682,4 +693,4 @@ setInterval(keepOnTitle, 250);
 $('#tbCam').addEventListener('click', () => $('#camBtn').click());
 $('#tbMic').addEventListener('click', () => $('#micBtn').click());
 
-export { bringAlong, checkExtensionUpdate, dockPushSoon, enterTheater, extProblem, maybeSendMeta, onDockMessage, onRemoteUserAction, openNetflixInParty, openNetflixSeparate, refreshExtensionPackage, renderServicePanel, renderServiceTiles, serviceName, theaterPost, theaterReportSoon, theaterSvc };
+export { bringAlong, checkExtensionUpdate, dockPushSoon, enterTheater, extProblem, maybeSendMeta, onDockMessage, onRemoteUserAction, openNetflixInParty, openNetflixSeparate, refreshExtensionPackage, renderServicePanel, renderServiceTiles, resetServiceSync, serviceName, theaterPost, theaterReportSoon, theaterSvc };

@@ -213,9 +213,12 @@ function catalogRequest(op, params = {}) {
   }
   const requestId = `ct${Date.now().toString(36)}${(++catalogRequestSeq).toString(36)}`;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { catalogRequests.delete(requestId); reject(new Error('Movies & TV request timed out.')); }, 15000);
+    const timer = setTimeout(() => { catalogRequests.delete(requestId); reject(new Error('Movies & TV did not respond. Try your search again.')); }, 30000);
     catalogRequests.set(requestId, { resolve, reject, timer });
-    conn.send({ type: 'catalog-query', op, requestId, ...params });
+    if (!conn.send({ type: 'catalog-query', op, requestId, ...params })) {
+      clearTimeout(timer); catalogRequests.delete(requestId);
+      reject(new Error('The room is reconnecting. Try again once it is connected.'));
+    }
   });
 }
 

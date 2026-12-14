@@ -18,14 +18,17 @@ export function trackPlayerWindow(key, { id, target = window, doc = document, re
     lastActivity = now();
     send('activity');
   };
-  target.addEventListener('pagehide', event => {
-    // A page in the back/forward cache still owns a window and can come back.
-    if (event.persisted) return;
+  target.addEventListener('pagehide', () => {
+    // Cached documents are no longer open players either. pageshow renews
+    // presence if Back restores the document during the close grace period.
     departed = true;
     cancel(timer);
     send('close');
   });
   target.addEventListener('pageshow', open);
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.visibilityState === 'visible') open();
+  });
   for (const name of ['pointerdown', 'pointermove', 'keydown', 'touchstart', 'wheel']) {
     doc.addEventListener(name, activity, { passive: true });
   }

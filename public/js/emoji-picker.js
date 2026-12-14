@@ -16,7 +16,12 @@
   let glyphContext;
   const emojiLike = text => /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20E3]/u.test(text);
   function nativeEmoji(emoji) {
-    if (glyphCache.has(emoji)) return glyphCache.get(emoji);
+    if (glyphCache.has(emoji)) {
+      const supported = glyphCache.get(emoji);
+      glyphCache.delete(emoji);
+      glyphCache.set(emoji, supported);
+      return supported;
+    }
     // An unsupported hand plus a colored skin-tone swatch is still a missing glyph.
     const base = emoji.replace(/[\u{1f3fb}-\u{1f3ff}]/gu, '');
     if (base !== emoji && !nativeEmoji(base)) return false;
@@ -33,7 +38,9 @@
         }
       }
     } catch { /* A disabled canvas uses the same image fallback. */ }
-    if (glyphCache.size >= 4096) glyphCache.clear(); glyphCache.set(emoji, supported); return supported;
+    if (glyphCache.size >= 4096) glyphCache.delete(glyphCache.keys().next().value);
+    glyphCache.set(emoji, supported);
+    return supported;
   }
   function emojiImage(emoji) {
     const id = Array.from(emoji).map(char => char.codePointAt(0).toString(16).padStart(4, '0')).join('_');
@@ -44,6 +51,7 @@
     return `<img src="${emojiImage(emoji)}" alt="${esc(emoji)}" title="${esc(label)} · Google Noto · CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="display:inline-block;width:${size}px;height:${size}px;vertical-align:-.15em;object-fit:contain">`;
   }
   function mediaUrl(value) {
+    if (typeof value === 'string' && value.length <= 56000 && /^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) return value;
     try {
       const u = new URL(value);
       const giphy = /^(?:media[0-4]?|i)\.giphy\.com$/.test(u.hostname) && /^\/media\/(?:[A-Za-z0-9._-]+\/){1,3}[A-Za-z0-9._-]+\.(?:gif|webp)$/.test(u.pathname);
@@ -54,6 +62,7 @@
   function chatHtml(text) {
     const url = mediaUrl(String(text || '').trim());
     if (url) {
+      if (url.startsWith('data:image/webp;')) return `<img src="${esc(url)}" alt="Shared image" loading="lazy" decoding="async" style="display:block;max-width:100%;max-height:240px;width:auto;border-radius:10px;margin:6px 0">`;
       const google = url.startsWith('https://fonts.gstatic.com/');
       return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${google ? 'Google Noto · CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)' : 'GIF from GIPHY'}"><img src="${esc(url)}" alt="${google ? 'Animated sticker by Google Noto' : 'GIF from GIPHY'}" loading="lazy" decoding="async" referrerpolicy="no-referrer" style="display:block;max-width:100%;max-height:160px;width:auto;border-radius:10px;margin:6px 0"></a>`;
     }
@@ -64,25 +73,58 @@
     const html = parts.map(part => emojiLike(part) ? emojiHtml(part, undefined, size) : esc(part)).join('');
     return onlyEmoji ? `<span style="font-size:32px;line-height:1.3">${html}</span>` : html;
   }
-  function createDraft(input) {
+  async function clipboardImage(file) {
+    if (!/^image\/(png|jpeg|webp|gif|bmp)$/.test(file.type) || file.size > 20 * 1024 * 1024) throw Error('Paste a PNG, JPG, WebP or GIF image smaller than 20 MB.');
+    const bitmap = await createImageBitmap(file);
+    try {
+      const scale = Math.min(1, 1600 / bitmap.width, 1200 / bitmap.height);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      for (let attempt = 0; attempt < 8; attempt++) {
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', .78));
+        if (!blob || blob.type !== 'image/webp') throw Error('This browser cannot prepare pasted images for chat.');
+        if (blob.size <= 41000) return await new Promise((resolve, reject) => {
+          const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(Error('Could not read the pasted image.')); reader.readAsDataURL(blob);
+        });
+        canvas.width = Math.max(1, Math.round(canvas.width * .78)); canvas.height = Math.max(1, Math.round(canvas.height * .78));
+      }
+      throw Error('This image is too large for chat. Try a smaller image.');
+    } finally { bitmap.close(); }
+  }
+  function createDraft(input, { onError = message => { input.setCustomValidity?.(message); input.reportValidity?.(); } } = {}) {
     const doc = input.ownerDocument, card = doc.createElement('div'), image = doc.createElement('img'), label = doc.createElement('span'), remove = doc.createElement('button');
     card.setAttribute('aria-label', 'Attachment preview'); card.style.cssText = 'flex:1;min-width:0;align-items:center;gap:10px;padding:6px 8px;border:1px solid #9b742a;border-radius:10px;background:#1c1b17;color:#eef0f4;';
     image.style.cssText = 'width:54px;height:54px;object-fit:contain;border-radius:6px;'; image.referrerPolicy = 'no-referrer';
     label.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
     remove.type = 'button'; remove.textContent = '×'; remove.setAttribute('aria-label', 'Remove attachment'); remove.style.cssText = 'margin-left:auto;flex:none;width:28px;height:28px;border:0;border-radius:50%;background:#ffffff15;color:#fff;cursor:pointer;font-size:20px;';
     card.append(image, label, remove); input.parentNode.insertBefore(card, input);
-    let active = null, previousText = '';
+    let active = null, previousText = '', preparing = false;
     const sync = () => {
       const url = mediaUrl(input.value.trim()); input.hidden = !!url; card.style.display = url ? 'flex' : 'none';
-      if (url) { if (active !== url) image.src = url; active = url; const sticker = url.startsWith('https://fonts.gstatic.com/'); image.alt = sticker ? 'Sticker draft' : 'GIF draft'; label.textContent = (sticker ? 'Sticker' : 'GIF') + ' ready to send'; }
+      if (url) { if (active !== url) image.src = url; active = url; const kind = url.startsWith('data:') ? 'Image' : url.startsWith('https://fonts.gstatic.com/') ? 'Sticker' : 'GIF'; image.alt = kind + ' draft'; label.textContent = kind + ' ready to send'; }
       else { active = null; previousText = ''; image.removeAttribute('src'); }
     };
     remove.addEventListener('click', () => { input.value = previousText; sync(); input.focus(); });
-    input.addEventListener('input', sync); sync();
-    return { sync, pick(value) {
+    input.addEventListener('input', () => { input.setCustomValidity?.(''); sync(); }); sync();
+    const draft = { sync, pick(value) {
       if (mediaUrl(value)) { if (!active) previousText = input.value; input.value = value; sync(); input.form?.querySelector?.('[type=submit]')?.focus(); }
       else { if (active) input.value = previousText; const start = input.selectionStart ?? input.value.length; input.setRangeText(value, start, input.selectionEnd ?? start, 'end'); sync(); input.focus(); }
     } };
+    (input.form || input).addEventListener('paste', async event => {
+      const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file' && item.type.startsWith('image/'));
+      if (!item || input.disabled) return;
+      event.preventDefault();
+      if (preparing) return;
+      const file = item.getAsFile(); if (!file) return;
+      input.setCustomValidity?.('');
+      preparing = true; input.setAttribute('aria-busy', 'true');
+      try { const value = await clipboardImage(file); if (!input.disabled && input.isConnected) draft.pick(value); }
+      catch (error) { onError(error.message); }
+      finally { preparing = false; input.removeAttribute('aria-busy'); }
+    });
+    input.form?.addEventListener('submit', event => { if (preparing) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
+    return draft;
   }
   function create(container, { load, onPick, giphyKey = () => '', request = url => fetch(url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: globalThis.AbortSignal?.timeout?.(10000) }).then(async response => { if (!response.ok) throw Object.assign(Error(response.status === 429 ? 'Free GIF search limit reached. Try again later.' : 'GIPHY is unavailable. Check the key or try again later.'), { status: response.status }); return response.json(); }) }) {
     const doc = container.ownerDocument, root = container.shadowRoot || container.attachShadow({ mode: 'open' });

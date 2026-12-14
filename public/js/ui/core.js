@@ -31,7 +31,8 @@ const mode = parts[0] === 'host' ? 'host' : parts[0] === 'join' ? 'guest' : null
 const key = parts[1] || '';
 const isHost = mode === 'host';
 if (isHost) app.classList.add('is-host');
-if (isHost) trackPlayerWindow(key, { id: randId() });
+const windowId = isHost ? randId() : undefined;
+if (isHost) trackPlayerWindow(key, { id: windowId });
 
 const isTheater = new URLSearchParams(location.search).get('theater') === '1' && window.top !== window;
 const handoff = new URLSearchParams(location.hash.slice(1));
@@ -43,6 +44,7 @@ let clientId = store.get(isHost ? 'wp.hostId' : 'wp.clientId', null);
 if (!clientId) { clientId = randId(); store.set(isHost ? 'wp.hostId' : 'wp.clientId', clientId); }
 
 const S = {
+  windowId,
   chatLog: [],
   me: null, perms: {}, people: [], totalMbps: 0, movie: null, state: null, settings: {}, reactions: [],
   observatory: null, bookmarks: [], animeHistory: [], animeContinueHidden: [], playbackHistory: [],

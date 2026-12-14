@@ -16,7 +16,7 @@ function element(attrs = {}, text = '') {
 }
 async function fixture({ service = 'netflix', title = "India's Got Latent", storage = new Map(), session = new Map() } = {}) {
   let tick, now = 1000, gate = false;
-  const links = [], dialogs = [], controls = [], headings = [], events = {}, saved = session, videos = [], metadata = [], reports = [];
+  const links = [], dialogs = [], controls = [], headings = [], events = {}, saved = session, videos = [], metadata = [], reports = [], progress = [];
   const hostname = service === 'netflix' ? 'www.netflix.com' : 'www.primevideo.com';
   const search = service === 'netflix' ? `https://${hostname}/search?q=${encodeURIComponent(title)}` : `https://${hostname}/search?phrase=${encodeURIComponent(title)}`;
   const location = new URL(search), window = { addEventListener(type, fn) { events['window:' + type] = fn; },
@@ -40,13 +40,17 @@ async function fixture({ service = 'netflix', title = "India's Got Latent", stor
     sessionStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) },
     setInterval(fn) { tick = fn; }, chrome: { storage: { local: {
       get: async key => ({ [key]: storage.get(key) }), set: async data => { for (const [key, value] of Object.entries(data)) storage.set(key, JSON.parse(JSON.stringify(value))); },
-    } }, runtime: { sendMessage: async message => { if (message.wp === 'catalog-launch') return { ...request }; reports.push(message); return {}; } } },
+    } }, runtime: { sendMessage: async message => {
+      if (message.wp === 'catalog-launch') return { ...request };
+      (message.wp === 'catalog-launch-progress' ? progress : reports).push(message);
+      return {};
+    } } },
   });
   vm.runInContext(read('extension/services.js'), context);
   vm.runInContext(read('extension/playback-history.js'), context);
   vm.runInContext(read('extension/catalog-launch.js'), context);
   await settle();
-  return { links, dialogs, controls, headings, request, location, events, saved, storage, videos, metadata, reports, window, context,
+  return { links, dialogs, controls, headings, request, location, events, saved, storage, videos, metadata, reports, progress, window, context,
     set gate(value) { gate = value; },
     async tick(ms = 1000) { now += ms; await tick(); },
     details(playLabel = 'Resume episode 3') {
@@ -58,6 +62,22 @@ async function fixture({ service = 'netflix', title = "India's Got Latent", stor
     },
   };
 }
+
+test('catalog reports search and sign-in promptly and offers manual playback when the search expires', async () => {
+  const f = await fixture();
+  assert.deepEqual(f.progress.map(message => message.stage), ['search']);
+  f.gate = true;
+  await f.tick(30000);
+  assert.equal(f.progress.at(-1).stage, 'signin');
+  assert.equal(f.reports.length, 0);
+  f.gate = false;
+  await f.tick();
+  assert.equal(f.progress.at(-1).stage, 'search');
+  await f.tick(15000);
+  assert.match(f.reports[0].error, /Choose the title and press Play or Resume/);
+  await f.tick(4000);
+  assert.equal(f.reports.length, 1);
+});
 
 test('catalog launch selects the exact title, then its native Resume, preserving the service timestamp', async () => {
   const f = await fixture(), unrelated = element({ href: '/title/111', 'aria-label': 'The Great Indian Kapil Show' });

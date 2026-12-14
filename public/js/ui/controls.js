@@ -81,11 +81,15 @@ function renderNotice() {
   let html = '';
   if (S.movie) {
     if (M.error && M.isAdapter) {
-      html = `<span>${esc(M.error.message || (M.error.yt === 101 || M.error.yt === 150 ? 'The owner of this YouTube video doesn\'t allow playing it outside YouTube. The host can show it with "Everyone opens it in their own tab" instead.' : 'This video couldn\'t be loaded.'))}</span>`;
+      const restricted = M.error.yt === 101 || M.error.yt === 150;
+      const message = restricted ? 'This video blocks the embedded player. Play it here using Watch Party Sync.'
+        : M.error.yt === 153 ? 'YouTube could not identify this player. Restart Watch Party and reload the page. If this continues, allow referrers for this site in your browser privacy settings.'
+        : 'This video couldn\'t be loaded.';
+      html = `<span>${esc(M.error.message || message)}</span>${restricted && isHost ? '<button class="btn sm" type="button" data-youtube-party>Play in Watch Party</button>' : ''}`;
     } else if (M === remote) {
       html = ''; // the service panel explains what to do
     } else if (S.filePlaybackError) {
-      html = `<span>${esc(S.filePlaybackError)} Ask the host to open Options and pick a lower picture quality if this device can't play the movie's format.</span>`;
+      html = `<span>${esc(S.filePlaybackError)}${S.filePlaybackError.includes('H.264') ? '' : ' Ask the host to prepare a new compatible copy in the Library.'}</span>`;
     } else if (video.error) {
       const apple = PLATFORM.appleMobile || PLATFORM.safari;
       const message = apple
@@ -120,6 +124,12 @@ function pictureHintHidden(id) {
   try { const h = JSON.parse(localStorage.getItem('wp.hideHint') || '[]'); return h.length >= 2 || h.includes(id); } catch { return false; }
 }
 $('#stageNotice').addEventListener('click', e => {
+  if (e.target.closest('[data-youtube-party]') && isHost && S.movie?.kind === 'youtube') {
+    e.stopPropagation();
+    conn.send({ type: 'select-url', url: S.movie.url, inTabs: true, title: S.movie.title,
+      duration: S.movie.duration || 0, position: Math.max(0, player.expected()), playing: !!S.state?.playing });
+    return;
+  }
   if (!e.target.closest('[data-hide-hint]') || !S.movie) return;
   e.stopPropagation();
   try { const h = JSON.parse(localStorage.getItem('wp.hideHint') || '[]'); h.push(S.movie.id); localStorage.setItem('wp.hideHint', JSON.stringify(h.slice(-50))); } catch { /* private window */ }
@@ -199,25 +209,36 @@ function togglePlay() {
   const playing = S.state && (S.state.playing || S.state.waiting);
   if (!canControl()) return noPerm('playback');
   const pos = localPos();
+  // Use the resume gesture before the room command's asynchronous round trip.
+  if (!playing && !M.isAdapter) player.tryPlay();
   osd(playing ? 'Paused' : 'Play');
   sendCmd(playing ? 'pause' : 'play', pos);
 }
 // Pressing skip several times quickly adds up (+10, +20, +30) instead of fighting itself.
 let seekChain = null;
+const MAX_SEEK_BURST = 120;
 function seekBy(d) {
   if (!canControl()) return noPerm('playback');
-  if (!S.movie) return;
-  const dur = S.movie.duration || M.duration || Infinity;
-  const base = seekChain && performance.now() - seekChain.t < 1500 ? seekChain.target : localPos();
-  const target = Math.max(0, Math.min(dur - 0.5, base + d));
-  const total = (seekChain && performance.now() - seekChain.t < 1500 ? seekChain.total : 0) + d;
-  const burst = !!(seekChain && performance.now() - seekChain.t < 1500);
-  seekChain = { target, total, t: performance.now() };
+  const movie = S.movie;
+  if (!movie) return;
+  const now = performance.now();
+  const burst = seekChain?.movieId === movie.id && now - seekChain.t < 1500;
+  const origin = burst ? seekChain.origin : localPos();
+  const base = burst ? seekChain.target : origin;
+  const duration = movie.duration || M.duration || Infinity;
+  const min = Math.max(0, origin - MAX_SEEK_BURST);
+  const max = Math.min(duration - 0.5, origin + MAX_SEEK_BURST);
+  const target = Math.max(0, Math.min(max, Math.max(min, base + d)));
+  const total = Math.round(target - origin);
+  seekChain = { movieId: movie.id, origin, target, t: now };
   osd(`${total >= 0 ? '+' : '−'}${Math.abs(total)} s`);
+  if (burst && target === base) return;
 
   if (burst && M.isAdapter && M !== ytMedia) {
     M.holdUntil = Math.max(M.holdUntil || 0, performance.now() + 330);
-    clearTimeout(seekBy.t); seekBy.t = setTimeout(() => player.correct(), 350);
+    const media = M;
+    clearTimeout(seekBy.t);
+    seekBy.t = setTimeout(() => { if (S.movie?.id === movie.id && M === media) player.correct(); }, 350);
   }
   sendCmd('seek', target);
 }
@@ -264,6 +285,7 @@ let swipedAt = 0;
   const onPicture = t => t === video || (t && t.id === 'clickLayer');
 
   const noSwipe = t => !t || !t.closest || !!t.closest('.controls, button, input, select, textarea, .cams, .chat-float, .quick-chat, .toasts, .notification-panel, .pop, .stage-empty');
+  const atBrowserEdge = x => x < 24 || x > (document.documentElement.clientWidth || window.innerWidth) - 24;
   let sw = null;
   const begin = (x, y, target, id) => { sw = noSwipe(target) ? null : { id, x, y, at: performance.now(), wasIdle: stage.dataset.idle === 'true', claimed: false, side: x - stage.getBoundingClientRect().left < stage.clientWidth / 2 ? 'brightness' : 'volume', brightness: pictureBrightness, volume: M.muted ? 0 : M.volume }; };
   const move = (x, y) => {
@@ -292,7 +314,11 @@ let swipedAt = 0;
     swipedAt = performance.now();
     if (st.wasIdle) { setIdle(true); clearTimeout(idleTimer); }
   };
-  stage.addEventListener('touchstart', e => { if (e.touches.length === 1) begin(e.touches[0].clientX, e.touches[0].clientY, e.target, 'touch'); else sw = null; }, { capture: true, passive: true });
+  stage.addEventListener('touchstart', e => {
+    const touch = e.touches[0];
+    if (e.touches.length === 1 && !atBrowserEdge(touch.clientX)) begin(touch.clientX, touch.clientY, e.target, 'touch');
+    else sw = null;
+  }, { capture: true, passive: true });
   stage.addEventListener('touchmove', e => {
     if (!sw || sw.id !== 'touch' || e.touches.length !== 1) return;
     move(e.touches[0].clientX, e.touches[0].clientY);
@@ -372,6 +398,7 @@ const fullscreen = new StageFullscreen(stage, fs => {
   // Leave that presentation before expanding the stage with our HTML controls.
   try { if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.(); } catch {}
   fullscreen.expandPage();
+  toast('Use the fullscreen button or press Escape to exit the expanded player.');
 } });
 function isFs() { return fullscreen.active; }
 function toggleFullscreen() { fullscreen.toggle().catch(() => {}); }
@@ -420,6 +447,7 @@ const wake = e => {
 for (const ev of ['pointermove', 'mousemove', 'pointerdown', 'wheel', 'touchstart']) document.addEventListener(ev, wake, { capture: true, passive: true });
 document.addEventListener('fullscreenchange', () => poke());
 document.addEventListener('webkitfullscreenchange', () => poke());
+stage.addEventListener('focusin', poke);
 poke();
 
 function closePops(except) {
@@ -542,6 +570,7 @@ $('#ccPop').addEventListener('change', e => {
 
 document.addEventListener('keydown', e => {
   if (app.dataset.screen !== 'room') return;
+  if (e.key === 'Tab' && stage.dataset.idle === 'true') poke();
   // sliders (volume, seek bar) and buttons keep focus after a click; the arrow keys should still work then
   const field = (e.composedPath?.()[0] || e.target).closest('input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=button]), textarea, select, [contenteditable]');
   if (e.key === 'Escape') { closePops(); $('#quickChat').hidden = true; return; }
@@ -560,6 +589,7 @@ document.addEventListener('keydown', e => {
     if (e.repeat && S._lastSkipKey && performance.now() - S._lastSkipKey < 200) return;
     S._lastSkipKey = performance.now();
     seekBy(e.key === 'ArrowLeft' ? -10 : 10);
+    return; // Seeking keeps the current control visibility; only pointer input wakes it.
   }
   else if (e.key === 'ArrowUp') { e.preventDefault(); changeVolume(0.05); }
   else if (e.key === 'ArrowDown') { e.preventDefault(); changeVolume(-0.05); }
@@ -572,15 +602,31 @@ document.addEventListener('keydown', e => {
 });
 
 // A phone that dims and locks its screen pauses the video. Ask it to stay awake while something plays.
-let wakeLock = null;
+let wakeLock = null, wakeLockPending = false, wantsWakeLock = false;
 async function keepAwake(on) {
+  wantsWakeLock = on;
   if (!('wakeLock' in navigator)) return;
   try {
-    if (on && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
-    else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    if (!on && wakeLock) {
+      const previous = wakeLock;
+      wakeLock = null;
+      await previous.release();
+    } else if (on && !wakeLock && !wakeLockPending) {
+      wakeLockPending = true;
+      try {
+        const acquired = await navigator.wakeLock.request('screen');
+        if (!wantsWakeLock) { await acquired.release(); return; }
+        wakeLock = acquired;
+        acquired.addEventListener('release', () => { if (wakeLock === acquired) wakeLock = null; });
+      } finally { wakeLockPending = false; }
+    }
   } catch { /* not allowed right now (e.g. tab hidden) */ }
 }
-setInterval(() => keepAwake(!!(S.movie && S.state && (S.state.playing || S.state.waiting) && document.visibilityState === 'visible')), 2000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.movie && S.state && S.state.playing) keepAwake(true); });
+function updateWakeLock() {
+  keepAwake(!!(conn?.ws?.readyState === 1 && app.dataset.screen === 'room' &&
+    S.movie && (S.state?.playing || S.state?.waiting) && document.visibilityState === 'visible'));
+}
+setInterval(updateWakeLock, 2000);
+document.addEventListener('visibilitychange', updateWakeLock);
 
-export { applyPerms, buildCcMenu, closePops, isFs, noPerm, poke, renderNotice, renderNowPlaying, scheduleUi, seekBy, selectSub, sendCmd, staleOwnEcho, subtitleTimingKey, togglePlay, togglePop };
+export { applyPerms, buildCcMenu, changeVolume, closePops, isFs, noPerm, poke, renderNotice, renderNowPlaying, scheduleUi, seekBy, selectSub, sendCmd, staleOwnEcho, subtitleTimingKey, togglePlay, togglePop, updateWakeLock };

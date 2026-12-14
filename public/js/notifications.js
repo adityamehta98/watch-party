@@ -5,11 +5,20 @@ export function createNotificationCenter(panel, { send, host, id }) {
   let entries = [], session = null;
   const pending = new Map();
   const callbacks = new Map();
+  const expire = () => {
+    const cutoff = Date.now() - 48 * 3600e3;
+    entries = entries.filter(entry => {
+      if (entry.ts >= cutoff) return true;
+      callbacks.delete(entry.id); pending.delete(entry.id);
+      return false;
+    });
+  };
   clear.hidden = !host;
   clear.addEventListener('click', () => { if (host) send({ type: 'notifications-clear' }); });
   panel.addEventListener('click', event => event.stopPropagation());
   const render = () => {
     if (panel.hidden) return;
+    expire();
     list.replaceChildren();
     if (!entries.length) { const empty = doc.createElement('p'); empty.className = 'fine'; empty.textContent = 'No notifications this session.'; list.appendChild(empty); }
     for (const entry of [...entries].reverse()) {
@@ -42,6 +51,7 @@ export function createNotificationCenter(panel, { send, host, id }) {
       add(entry); pending.set(entry.id, entry); send({ type: 'notification', id: entry.id, text: entry.text, kind }); return entry.id;
     },
     load(history, nextSession) {
+      expire();
       if (session && session !== nextSession) pending.clear();
       session = nextSession; entries = []; callbacks.clear();
       for (const entry of history || []) { pending.delete(entry.id); entries.push(entry); }

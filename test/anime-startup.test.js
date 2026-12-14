@@ -59,6 +59,28 @@ test('a new episode cancels the previous loading screen exit', () => {
   assert.equal(f.overlay.hidden, true);
 });
 
+test('a delayed first paint never cuts off the loading screen exit animation', async () => {
+  const f = startup();
+  let finish;
+  f.overlay.getAnimations = () => [{ animationName: 'tune-out', finished: new Promise(resolve => { finish = resolve; }) }];
+  f.show(); f.advance(700); f.hide();
+  f.advance(600);
+  assert.equal(f.overlay.hidden, false, 'a wall-clock timer must not cut off a delayed fade');
+  finish(); await Promise.resolve();
+  assert.equal(f.overlay.hidden, true);
+});
+
+test('completion of an old fade cannot hide a new episode during its own fade', async () => {
+  const f = startup(), finish = [];
+  f.overlay.getAnimations = () => [{ animationName: 'tune-out', finished: new Promise(resolve => { finish.push(resolve); }) }];
+  f.show(); f.advance(700); f.hide();
+  f.show('Episode 2'); f.advance(700); f.hide();
+  finish[0](); await Promise.resolve();
+  assert.equal(f.overlay.hidden, false);
+  finish[1](); await Promise.resolve();
+  assert.equal(f.overlay.hidden, true);
+});
+
 test('a new episode also cancels a pending minimum loading time', () => {
   const f = startup();
   f.show(); f.hide(); f.advance(100); f.show('Episode 2'); f.hide();

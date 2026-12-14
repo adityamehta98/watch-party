@@ -21,7 +21,7 @@ const act = action => send({ type: 'ui-action', action });
 function onMessage(m) {
   if (m.type === 'none') { ui = null; $('#none').hidden = false; $('#app').hidden = true; closeRtc(); return; }
   if (m.type === 'bound') { $('#none').hidden = true; $('#app').hidden = false; return; }
-  if (m.type === 'ui') { ui = m.ui; document.documentElement.dataset.theme = ui.theme === 'light' ? 'light' : 'dark'; $('#none').hidden = true; $('#app').hidden = false; render(); return; }
+  if (m.type === 'ui') { ui = { chat: ui?.chat || [], ...m.ui }; document.documentElement.dataset.theme = ui.theme === 'light' ? 'light' : 'dark'; $('#none').hidden = true; $('#app').hidden = false; render(); return; }
   if (m.type === 'ui-time') { time = { ...m.t, got: Date.now() }; renderTime(); return; }
   if (m.type === 'dock-rtc') onRtc(m.data || {});
 }
@@ -54,9 +54,8 @@ function render() {
   $('#notice').hidden = !notice;
   $('#notice').textContent = notice;
 
-  const cb = $('#camBtn'), mb = $('#micBtn');
-  cb.textContent = ui.myCam ? 'Camera on' : 'Camera off'; cb.classList.toggle('on', ui.myCam); cb.disabled = !ui.canCam;
-  mb.textContent = ui.myMic ? 'Mic on' : 'Mic off'; mb.classList.toggle('on', ui.myMic); mb.disabled = !ui.canCam;
+  renderMediaButton($('#camBtn'), 'camera', ui.myCam);
+  renderMediaButton($('#micBtn'), 'microphone', ui.myMic);
 
   const rk = JSON.stringify([ui.reactions, ui.canReact]);
   if (rk !== lastReactKey) {
@@ -85,6 +84,13 @@ function render() {
   renderTime();
 }
 
+function renderMediaButton(button, device, enabled) {
+  button.classList.toggle('on', !!enabled);
+  button.setAttribute('aria-pressed', String(!!enabled));
+  button.title = `Turn ${device} ${enabled ? 'off' : 'on'}`;
+  button.disabled = !ui.canCam;
+}
+
 function livePos() {
   if (!time) return 0;
   return time.pos + (time.playing ? (Date.now() - time.got) / 1000 : 0);
@@ -108,14 +114,12 @@ function renderCams() {
   const box = $('#cams');
   const cameras = (ui && ui.cams) || [];
   const camKey = c => c.id || `name:${c.name}`;
-  const active = new Map(cameras.map(c => [camKey(c), c]));
+  const byPerson = new Map(cameras.map(c => [camKey(c), c]));
   const selfCamera = cameras.find(c => c.self);
-  const want = ((ui && ui.people) || []).map(p => {
-    const key = p.id || `name:${p.name}`, cam = active.get(key) || (p.me ? selfCamera : null);
-    active.delete(key); if (cam) active.delete(camKey(cam));
-    return { ...cam, key, name: p.me ? 'You' : p.name, self: !!p.me, cam: !!(p.cam || cam), mic: !!p.mic };
+  const want = ((ui && ui.people) || []).filter(p => p.cam && p.camVisible !== false).map(p => {
+    const key = camKey(p), cam = byPerson.get(key) || (p.me ? selfCamera : null);
+    return { ...cam, key, name: p.me ? 'You' : p.name, self: !!p.me, mic: !!p.mic };
   });
-  for (const cam of active.values()) want.push({ ...cam, key: cam.id || `name:${cam.name}`, cam: true, mic: true });
   const ids = new Set(want.map(c => c.key));
   for (const el of [...box.children]) if (!ids.has(el.dataset.key)) el.remove();
   for (const c of want) {
@@ -129,14 +133,16 @@ function renderCams() {
     }
     el.classList.toggle('self', !!c.self);
     el.querySelector('.cam-label span').textContent = c.name;
-    const avatar = el.querySelector('.cam-avatar'); avatar.hidden = !!c.cam;
+    const avatar = el.querySelector('.cam-avatar');
     const avatarText = avatar.querySelector('b'); avatarText.textContent = initials(c.name); avatarText.style.background = `hsl(${hue(c.name)} 65% 68%)`;
     el.querySelector('.cam-label i').hidden = !!c.mic;
     const v = el.querySelector('video');
     const s = streams.get(c.sid);
-    v.style.visibility = c.cam ? 'visible' : 'hidden';
-    if (!c.cam && v.srcObject) v.srcObject = null;
-    else if (c.cam && s && v.srcObject !== s) { v.srcObject = s; v.play().catch(() => {}); }
+    avatar.hidden = !!s;
+    if (v.srcObject !== (s || null)) {
+      v.srcObject = s || null;
+      if (s) v.play().catch(() => {});
+    }
   }
 }
 function closeRtc() { if (pc) try { pc.close(); } catch {} pc = null; streams.clear(); pendingIce = []; }
@@ -144,7 +150,9 @@ async function onRtc(d) {
   try {
     if (d.none) { closeRtc(); renderCams(); return; }
     if (d.sdp && d.sdp.type === 'offer') {
+      const earlyIce = pc ? [] : pendingIce;
       closeRtc();
+      pendingIce = earlyIce;
       const conn = new RTCPeerConnection();
       pc = conn;
       conn.ontrack = e => {
@@ -204,8 +212,9 @@ $('#chatForm').addEventListener('submit', e => {
 $('#partyBtn').addEventListener('click', () => send({ type: 'party-tab' }));
 $('#bigBtn').addEventListener('click', () => send({ type: 'big-screen' }));
 document.addEventListener('keydown', e => {
-  if (e.target.closest('input')) return;
-  if (e.key === ' ' || e.key === 'k') { e.preventDefault(); act({ op: 'toggle' }); }
+  if (!ui?.canControl || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+      e.target.isContentEditable || e.target.closest('button, input, textarea, select, a[href], summary, [role="button"], [role="slider"]')) return;
+  if ((e.key === ' ' || e.key === 'k') && !e.repeat) { e.preventDefault(); act({ op: 'toggle' }); }
   else if (e.key === 'ArrowLeft') { e.preventDefault(); act({ op: 'seek-by', by: -10 }); }
   else if (e.key === 'ArrowRight') { e.preventDefault(); act({ op: 'seek-by', by: 10 }); }
 });

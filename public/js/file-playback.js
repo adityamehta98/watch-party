@@ -27,6 +27,14 @@ export class FilePlayback {
     this.ready = false;
     this.networkRetries = 0;
     this.mediaRecoveries = 0;
+    this.lastError = null;
+    video.addEventListener?.('loadeddata', () => this.markReady());
+  }
+
+  markReady() {
+    if (!this.hls || this.ready || this.video.readyState < 2 || !(this.video.videoWidth > 0)) return;
+    this.ready = true;
+    this.onReady(this.source);
   }
 
   get ownsErrors() { return this.mode === 'hls-js'; }
@@ -57,6 +65,7 @@ export class FilePlayback {
     this.destroyHls();
     this.mode = source.type;
     this.source = source;
+    this.lastError = null;
     this.ready = false;
     this.networkRetries = 0;
     this.mediaRecoveries = 0;
@@ -99,8 +108,12 @@ export class FilePlayback {
     let manifestParsed = false;
     const fail = data => {
       if (generation !== this.generation) return;
+      this.video.pause();
+      this.ready = false;
       this.destroyHls();
-      this.onFatal(new Error(data?.details || 'The streaming copy could not be played'), source);
+      const codecError = /Codec|IncompatibleCodecs/.test(data?.details || '');
+      this.lastError = { details: data?.details, mimeType: data?.mimeType || data?.mime, reason: data?.error?.message || data?.reason, sourceType: source.type };
+      this.onFatal(new Error(codecError ? 'This browser could not open the video codec. In Library Options, select H.264 compatibility copy if needed.' : data?.details || 'The streaming copy could not be played'), source);
     };
     hls.on(Hls.Events.MEDIA_ATTACHED, () => {
       if (generation === this.generation) hls.loadSource(source.url);
@@ -113,10 +126,10 @@ export class FilePlayback {
     });
     hls.on(Hls.Events.FRAG_BUFFERED, () => {
       if (generation !== this.generation || this.ready) return;
-      this.ready = true;
-      this.onReady(source);
+      this.markReady();
     });
     hls.on(Hls.Events.ERROR, (_event, data) => {
+      if (generation === this.generation && ['bufferAddCodecError', 'bufferIncompatibleCodecsError', 'manifestIncompatibleCodecsError'].includes(data?.details)) { fail(data); return; }
       if (generation !== this.generation || !data?.fatal) return;
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR && this.networkRetries++ < 2) {
         // startLoad() only restarts segment loading. Before a manifest exists it

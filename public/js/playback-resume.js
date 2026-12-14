@@ -5,6 +5,26 @@ const time = value => {
   return `${hours ? `${hours}:${String(minutes).padStart(2, '0')}` : minutes}:${String(seconds % 60).padStart(2, '0')}`;
 };
 export function playbackResumeEntries(entries) {
+  // Public Netflix pages can omit later episodes. Reuse artwork from a known
+  // show only when its exact title matches the saved episode label uniquely.
+  // These copies are for display; the saved URL and progress remain authoritative.
+  entries = entries.map(entry => {
+    if (entry.service !== 'netflix' || entry.netflix?.poster || entry.poster) return entry;
+    const title = String(entry.title || '').normalize('NFKC');
+    const matches = entries.filter(other => {
+      const name = other.service === 'netflix' && other.netflix?.episode && other.netflix?.title;
+      if (!name || !other.netflix.seriesId || !other.netflix.poster) return false;
+      if (entry.netflix?.seriesId) return entry.netflix.seriesId === other.netflix.seriesId;
+      const prefix = name.normalize('NFKC');
+      return title.startsWith(prefix) && /^\s*E\d{1,4}(?!\d)/.test(title.slice(prefix.length));
+    });
+    if (!matches.length || new Set(matches.map(other => other.netflix.seriesId)).size !== 1) return entry;
+    const known = matches[0].netflix;
+    const episode = /^\s*E(\d{1,4})(?!\d)\s*(.*)$/.exec(title.slice(known.title.normalize('NFKC').length));
+    return { ...entry, netflix: { ...entry.netflix, title: entry.netflix?.title || known.title,
+      seriesId: known.seriesId, poster: known.poster,
+      ...(!entry.netflix?.episode && episode ? { episode: Number(episode[1]), episodeTitle: episode[2] } : {}) } };
+  });
   const groups = new Map();
   for (const entry of [...entries].sort((a, b) => b.updatedAt - a.updatedAt)) {
     const series = entry.service === 'netflix' && entry.netflix?.episode
@@ -32,7 +52,10 @@ export function playbackResumeCard(entry, canDismiss) {
     <button type="button" class="anime-resume-open" data-playback-play="${esc(entry.id)}" aria-label="${esc(accessibleTitle)} · Resume at ${esc(stamp)}">
       <span class="anime-resume-art"><span class="anime-resume-placeholder" aria-hidden="true"><svg><use href="#i-film"/></svg></span>
         ${poster ? `<img class="playback-resume-poster" src="${esc(poster)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
-        <span class="playback-resume-title${poster ? ' with-poster' : ''}"><small>${esc(entry.serviceName || (entry.kind === 'file' ? 'Your library' : 'Movies & TV'))}</small><strong>${esc(title)}</strong>${episode ? `<span class="playback-resume-episode">${esc(episode)}</span>` : ''}<small>${esc(stamp)}</small></span>
+        <span class="anime-resume-overlay" aria-hidden="true">
+          <span class="anime-resume-play"><svg viewBox="0 0 24 24"><path d="M9 5v14l11-7z" fill="currentColor" stroke="none"/></svg></span>
+          <span class="anime-resume-hover-label"><strong>${esc(title)}</strong>${episode ? `<span class="playback-resume-episode">${esc(episode)}</span>` : ''}<small>${esc(entry.serviceName || (entry.kind === 'file' ? 'Your library' : 'Movies & TV'))}</small><small>${esc(stamp)}</small></span>
+        </span>
       </span>
       <span class="anime-resume-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent.toFixed(1)}" aria-valuetext="${esc(stamp)}"><span style="width:${percent.toFixed(3)}%"></span></span>
     </button>

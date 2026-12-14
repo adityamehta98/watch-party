@@ -76,7 +76,8 @@ function renderMoreControls() {
   const current = video.videoHeight ? `${video.videoHeight}p` : 'Source quality';
   setHtml(row, levels.length && isNativeMovie(S.movie)
     ? `<label class="caption-language">Video quality<select data-quality aria-label="Video quality"><option value="-1" ${hls.autoLevelEnabled ? 'selected' : ''}>Auto</option>${levels.map((l, i) => `<option value="${i}" ${!hls.autoLevelEnabled && hls.loadLevel === i ? 'selected' : ''}>${l.height ? `${l.height}p` : `${Math.round(l.bitrate / 1000)} kbps`}</option>`).join('')}</select></label>`
-    : kind === 'youtube' || kind === 'service' ? `<button type="button" data-quality-native ${kind === 'service' && !remote?.linked ? 'disabled title="Connect Watch Party Sync to this service first"' : ''}>Video quality · Player settings</button>`
+    : kind === 'youtube' ? `<label class="caption-language">Video quality${ytMedia.playingQuality ? ` · now ${ytMedia.playingQuality}p` : ''}<select data-yt-quality aria-label="Video quality"><option value="0">Auto</option>${ytMedia.qualityLevels.map(q => `<option value="${q}" ${q === Number(store.get('wp.youtubeQuality', 0)) ? 'selected' : ''}>${q}p</option>`).join('')}</select></label>`
+    : kind === 'service' ? `<button type="button" data-quality-native ${!remote?.linked ? 'disabled title="Connect Watch Party Sync to this service first"' : ''}>Video quality · Player settings</button>`
       : `<div class="menu-note">Video quality: ${esc(current)}${filePlayback.source?.type === 'direct' ? ' (original)' : ''}</div>`);
   moreMenu.update({
     cam: S.cam, mic: S.mic,
@@ -89,24 +90,20 @@ function renderMoreControls() {
   });
 }
 $('#playerMorePop').addEventListener('change', e => {
+  if (e.target.matches('[data-yt-quality]')) { store.set('wp.youtubeQuality', Number(e.target.value) || 0); ytMedia.fit(); return; }
   if (!e.target.matches('[data-quality]') || !isNativeMovie(S.movie) || !filePlayback.hls) return;
   const level = Number(e.target.value);
   if (Number.isInteger(level) && level >= -1 && level < filePlayback.hls.levels.length) filePlayback.hls.nextLevel = level;
 });
 $('#playerMorePop').addEventListener('click', e => {
   if (!e.target.closest('[data-quality-native]')) return;
-  if (S.movie?.kind === 'youtube') {
-    stage.classList.add('youtube-settings'); ytMedia.setNativeControls(true);
-  } else if (S.movie?.kind === 'service') remote.post({ type: 'quality-settings' });
+  if (S.movie?.kind === 'service') remote.post({ type: 'quality-settings' });
   $('#playerMorePop').hidden = true;
 });
 $('#qualityBtn').addEventListener('click', e => {
   e.stopPropagation(); renderMoreControls();
   const native = $('#playerMorePop').querySelector('[data-quality-native]');
   if (native) native.click(); else $('#playerMoreBtn').click();
-});
-$('#ytSettingsClose').addEventListener('click', () => {
-  stage.classList.remove('youtube-settings'); ytMedia.setNativeControls(false);
 });
 function renderVisualControls() {
   const ambient = $('#ambientBtn'), eco = $('#ecoBtn');

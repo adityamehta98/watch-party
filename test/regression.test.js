@@ -40,8 +40,8 @@ test('browser DOM and icon references resolve', () => {
     assert.ok(tag, `${tab} tab`);
     assert.doesNotMatch(tag[1], /host-only|ctl-only/, `${tab} must be visible to every admitted user`);
   }
-  assert.match(page, /<section class="panel" data-panel="observatory">/);
-  assert.match(page, /<section class="panel" data-panel="library">/);
+  assert.match(page, /<section class="panel" data-panel="observatory"[^>]+role="tabpanel"/);
+  assert.match(page, /<section class="panel" data-panel="library"[^>]+role="tabpanel"/);
 
   for (const [htmlFile, jsFile] of [['extension/sidebar.html', 'extension/sidebar.js'], ['extension/theater.html', 'extension/theater.js']]) {
     const html = read(htmlFile), js = read(jsFile);
@@ -100,8 +100,8 @@ test('streaming overlays keep chat interactive, show every participant, and scat
   assert.match(service, /selfCamera = cameras\.find\(c => c\.self\)/);
   assert.match(sidebar, /selfCamera = cameras\.find\(c => c\.self\)/);
   assert.match(service, /if \(cam\) active\.delete\(camKey\(cam\)\)/);
-  assert.match(sidebar, /if \(cam\) active\.delete\(camKey\(cam\)\)/);
-  assert.match(app, /const want = \[\];[\s\S]{0,160}for \(const \[id, p\] of S\.peers\) if \(p\.media && p\.media\.cam\) want\.push/);
+  assert.match(sidebar, /ui\.people\.map\(p =>/);
+  assert.match(app, /const cameraState = mesh\.cameraState\(id\);\s+if \(p\.media\?\.cam && cameraState\) want\.push/);
   assert.match(app, /peopleHere\.map\(p => \(\{ id: p\.id,/);
 
   // Theater notifications live in the extension wrapper above the Netflix iframe. The hidden copy
@@ -122,20 +122,19 @@ test('streaming overlays keep chat interactive, show every participant, and scat
   assert.match(theater, /Math\.min\(520, Number\(requestedWidth\) \|\| 348\)/);
 });
 
-test('Netflix next episode preserves the active profile session before falling back to navigation', () => {
+test('Netflix episode changes use the room URL in the existing profile document', () => {
   const service = read('extension/service.js');
   const theater = read('extension/theater.js');
   const media = read('public/js/media.js');
   const app = require('./app-source');
 
-  assert.match(service, /nextEpisodeIntent = \{ url: sharedPageUrl\(\), at: Date\.now\(\) \}/);
-  assert.match(service, /advanceFrom: TOP && nextEpisodeIntent/);
+  assert.match(service, /episodeSelection = \{ url, at: Date\.now\(\), play: true \}/);
+  assert.match(service, /selectedFrom: TOP && episodeSelection/);
   assert.match(service, /c\.op === 'next' && NETFLIX/);
-  assert.match(media, /advance\(url\) \{ this\.cmd\(\{ op: 'next', url \}\); \}/);
-  assert.match(app, /remote\.advance\(movie\.url\)/);
-  assert.match(app, /transitioning: !!serviceAdvance/);
-  assert.match(theater, /nativeTransition = show && !!m\.transitioning/);
-  assert.match(theater, /show && !nativeTransition/);
+  assert.match(service, /wpSharedPageUrl\(c\.url\)/);
+  assert.match(media, /navigate\(url\) \{ this\.post\(\{ type: 'navigate', url \}\); \}/);
+  assert.match(app, /remote\.navigate\(movie\.url\)/);
+  assert.match(theater, /wp: 'service-navigate', url/);
 });
 
 test('anime HLS proxy signs links, rewrites playlists through itself, and converts subtitles', () => {
@@ -417,7 +416,7 @@ test('file playback owns HLS attachment, recovery, fallback, and stale loads', a
     destroy() { this.destroyed = true; }
   }
   const video = {
-    currentTime: 12, src: '', pause() {}, removeAttribute(name) { if (name === 'src') this.src = ''; },
+    currentTime: 12, src: '', readyState: 2, videoWidth: 320, pause() {}, removeAttribute(name) { if (name === 'src') this.src = ''; },
     load() { this.loads = (this.loads || 0) + 1; },
   };
   let ready = 0, fatal = 0;
@@ -709,7 +708,7 @@ test('Movies & TV selections use native playback, preserve position across langu
   assert.equal(room.publicSettings(false).movieTvConfigured, true);
 });
 
-test('tool, UPnP, tunnel, and TURN helpers retain expected behavior', async t => {
+test('tool, UPnP, and tunnel helpers retain expected behavior', async () => {
   const tools = require('../server/tools');
   assert.equal(tools.encoderLabel('hevc_nvenc'), 'NVIDIA GPU'); assert.equal(tools.encoderLabel(null), 'none');
   assert.deepEqual(await tools.detectEncoders(null), { hevc: null, h264: null, aac: null, hevcSoftware: false, h264Software: false, list: [] });
@@ -718,10 +717,6 @@ test('tool, UPnP, tunnel, and TURN helpers retain expected behavior', async t =>
   const { isPrivate, PortMapper } = require('../server/upnp');
   assert.ok(isPrivate('100.64.0.1')); assert.ok(!isPrivate('8.8.8.8')); assert.equal(new PortMapper().state.status, 'idle');
   const { Tunnel } = require('../server/tunnel'); assert.equal(new Tunnel(null, 8765).status, 'missing');
-  const { TurnServer } = require('../server/turn');
-  const turn = new TurnServer({ port: 0, username: 'u', password: 'p', localIps: ['10.0.0.2'] });
-  assert.equal(turn.advertisedIp(), '10.0.0.2'); assert.ok(turn.isOurIp('127.0.0.1'));
-  await turn.start(); t.after(() => turn.stop()); assert.ok(turn.sock.address().port > 0);
 });
 
 test('legacy Cloudflare settings are cleaned and launcher docs are accurate', () => {
@@ -739,12 +734,12 @@ test('legacy Cloudflare settings are cleaned and launcher docs are accurate', ()
 function event() { const listeners = []; return { addListener(fn) { listeners.push(fn); }, fire(...a) { return listeners.map(fn => fn(...a)); } }; }
 
 test('custom-site extension installs scoped ad rules and preserves same-site popup buttons', async () => {
-  const updates = [], removed = [], activated = [], timers = [];
+  const updates = [], removed = [], activated = [], timers = [], popupUrls = new Map([[21, 'https://popup.example/ad'], [22, 'https://video.example/signin']]);
   const runtimeMessage = event();
   const context = vm.createContext({ URL, URLSearchParams, console, self: {}, importScripts() {}, setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {}, chrome: {
     runtime: { id: 'ext', onConnect: event(), onMessage: runtimeMessage, getURL: p => `chrome-extension://ext/${p}` },
     sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
-    tabs: { onRemoved: event(), onCreated: event(), query: async () => [], get: async () => ({ url: 'chrome-extension://ext/theater.html' }), update: async (id, x) => { activated.push([id, x]); }, remove: async id => { removed.push(id); }, sendMessage: async () => {}, create: async () => ({ id: 2 }) },
+    tabs: { onRemoved: event(), onCreated: event(), query: async () => [], get: async id => ({ url: popupUrls.get(id) || 'chrome-extension://ext/theater.html', active: true }), update: async (id, x) => { activated.push([id, x]); }, remove: async id => { removed.push(id); }, sendMessage: async () => {}, create: async () => ({ id: 2 }) },
     webNavigation: { onCreatedNavigationTarget: event(), onDOMContentLoaded: event(), getAllFrames: async () => [] }, scripting: { executeScript: async () => {} }, windows: { get: async () => ({}), update: async () => {} },
     declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async x => { updates.push(x); } },
   } });
@@ -762,6 +757,9 @@ test('custom-site extension installs scoped ad rules and preserves same-site pop
   context.closeAdTab(21, 7, -1, 'https://popup.example/ad'); assert.equal(timers.at(-1).ms, 400);
   timers.at(-1).fn(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(removed, [21]); assert.equal(activated.at(-1)[0], 7);
+  context.closeAdTab(22, 7, -1, 'https://popup.example/redirect');
+  await timers.at(-1).fn();
+  assert.deepEqual(removed, [21], 'a tab that redirects onto the same site is preserved');
   const theater = read('extension/theater.js');
   assert.match(theater, /removeAttribute\('sandbox'\)/); assert.doesNotMatch(read('extension/theater.html'), /\ssandbox=/);
   assert.doesNotMatch(`${read('extension/service.js')}\n${read('extension/custom-clean.js')}`, /window\.open\s*=/);

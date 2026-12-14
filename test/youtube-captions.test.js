@@ -172,15 +172,12 @@ test('slow YouTube startup is not mistaken for browser autoplay denial', async (
   await assert.rejects(blocked, { name: 'NotAllowedError' });
 });
 
-test('native controls exist only while quality settings are open and preserve the playhead', async () => {
+test('quality choices are the picture heights YouTube offers, with no native controls', async () => {
   const { media, players } = await fixture();
-  players[0].time = 3725;
-  await media.setNativeControls(true);
-  assert.equal(players[0].destroyed, true);
-  assert.equal(players[1].options.playerVars.controls, 1);
-  assert.equal(players[1].options.playerVars.start, 3725);
-  players[1].options.events.onReady(); players[1].time = 3726;
-  await media.setNativeControls(false);
-  assert.equal(players[2].options.playerVars.controls, 0);
-  assert.equal(players[2].options.playerVars.start, 3726);
+  assert.equal(players[0].options.playerVars.controls, 0);
+  assert.deepEqual(Array.from(media.qualityLevels), []);
+  players[0].getAvailableQualityLevels = () => ['hd1080', 'hd720', 'large', 'auto'];
+  players[0].getPlaybackQuality = () => 'hd720';
+  assert.deepEqual(Array.from(media.qualityLevels), [1080, 720, 480]);
+  assert.equal(media.playingQuality, 720);
 });

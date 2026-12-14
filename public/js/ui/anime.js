@@ -171,11 +171,12 @@ $('#animeResults').addEventListener('click', e => {
   selectAnime({ anilistId: Number(card.dataset.aid), malId: Number(card.dataset.mal) || 0, ep, episodes: Number(card.dataset.episodes) || 0, lang, title, poster: card.dataset.poster || '' });
 });
 
-const tuneIn = { el: $('#tuneIn'), title: $('#tuneInTitle'), until: 0, waitTimer: 0, hideTimer: 0, awaitingMovie: false };
+const tuneIn = { el: $('#tuneIn'), title: $('#tuneInTitle'), until: 0, waitTimer: 0, hideTimer: 0, exitAnimation: null, awaitingMovie: false };
 const TUNE_IN_MIN = 700; // long enough not to flash; the picture is not held back beyond it
 function showTuneIn(label, awaitingMovie = false) {
   clearTimeout(tuneIn.waitTimer); clearTimeout(tuneIn.hideTimer);
   tuneIn.waitTimer = 0; tuneIn.hideTimer = 0;
+  tuneIn.exitAnimation = null;
   tuneIn.awaitingMovie = awaitingMovie;
   tuneIn.el.hidden = false;
   tuneIn.el.classList.remove('leaving');
@@ -195,6 +196,7 @@ function hideTuneIn(force = false) {
   if (force) {
     clearTimeout(tuneIn.waitTimer); clearTimeout(tuneIn.hideTimer);
     tuneIn.waitTimer = 0; tuneIn.hideTimer = 0;
+    tuneIn.exitAnimation = null;
     tuneIn.awaitingMovie = false;
     tuneIn.el.hidden = true; tuneIn.el.classList.remove('leaving'); return;
   }
@@ -209,7 +211,20 @@ function hideTuneIn(force = false) {
   }
   clearTimeout(tuneIn.waitTimer); tuneIn.waitTimer = 0;
   tuneIn.el.classList.add('leaving');
-  tuneIn.hideTimer = setTimeout(() => { tuneIn.el.hidden = true; tuneIn.el.classList.remove('leaving'); }, 300);
+  const fade = tuneIn.el.getAnimations?.().find(animation => animation.animationName === 'tune-out');
+  if (fade) {
+    tuneIn.exitAnimation = fade;
+    // CSS may start painting after this JS turn. Wait for its actual completion,
+    // and never let an old episode's fade hide a newly selected episode.
+    fade.finished.then(() => {
+      if (tuneIn.exitAnimation !== fade) return;
+      tuneIn.exitAnimation = null;
+      tuneIn.el.hidden = true; tuneIn.el.classList.remove('leaving');
+    }).catch(() => {}); // A new episode or an error can cancel the animation.
+  } else {
+    // Reduced-motion settings may disable CSS animations entirely.
+    tuneIn.hideTimer = setTimeout(() => { tuneIn.el.hidden = true; tuneIn.el.classList.remove('leaving'); }, 300);
+  }
 }
 video.addEventListener('playing', () => hideTuneIn());
 video.addEventListener('loadeddata', () => { if (video.readyState >= 3) hideTuneIn(); });
@@ -337,7 +352,7 @@ const skipBtn = $('#animeSkip');
 skipBtn.appendChild(Object.assign(document.createElement('span'), { className: 'count' }));
 const autoSkipBtn = $('#autoSkipBtn');
 const autoSkipOn = () => S.settings?.animeAutoSkip !== false;
-let skipCtx = null, skipAutoTimer = null;
+let skipCtx = null, skipAutoTimer = null, skipPoll = null;
 
 function animeSkipTarget() {
   const m = S.movie;
@@ -410,7 +425,6 @@ skipBtn.addEventListener('click', e => {
   stopCount(); if (skipCtx) { skipCtx.armed = false; skipCtx.done = true; }
   doAnimeSkip(t);
 });
-setInterval(updateAnimeSkip, 400);
 video.addEventListener('ended', () => {
   const m = S.movie;
   if (kindOf(m) !== 'anime' || !animeAutomationLeader() || !canControl() || !autoSkipOn()) return;
@@ -421,6 +435,9 @@ video.addEventListener('ended', () => {
 function renderAutoSkipBtn() {
   if (!autoSkipBtn) return;
   const show = S.movie && kindOf(S.movie) === 'anime';
+  const eligible = show && (S.movie.intro || S.movie.outro);
+  if (eligible && skipPoll === null) skipPoll = setInterval(updateAnimeSkip, 400);
+  if (!eligible && skipPoll !== null) { clearInterval(skipPoll); skipPoll = null; stopCount(); hideSkip(); skipCtx = null; }
   if (autoSkipBtn.hidden !== !show) autoSkipBtn.hidden = !show;
   const on = autoSkipOn();
   autoSkipBtn.disabled = !canControl();

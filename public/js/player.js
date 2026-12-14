@@ -42,7 +42,6 @@ export class SyncPlayer {
     this.vfCheck = null;
     this.presented = 0;
     this.rvfcFor = null;
-    this.sawPicture = false;
     this.badChecks = 0;
     this.handlers = null;
     this.attach(video);
@@ -135,7 +134,6 @@ export class SyncPlayer {
     this.lastRateDirection = 0;
     this.videoFailed = false;
     this.vfCheck = null;
-    this.sawPicture = false;
     this.badChecks = 0;
     const v = this.v;
     if (v.isAdapter) { if (movie) v.open(movie, () => this.state?.movieId === movie.id ? (this.clock.synced ? this.expected() : this.state.position) : null); else v.close(); this.onChange(); return; }
@@ -165,7 +163,8 @@ export class SyncPlayer {
     }
     this.state = state;
     this.correct();
-    if (prev && !prev.playing && state.playing && this.v.isAdapter && this.v.readyState >= 1 && this.clock.now() >= state.anchor && !this.blocked && !this.playPending) this.tryPlay();
+    if (prev && !prev.playing && state.playing && this.v.isAdapter && this.v.readyState >= 1 && this.clock.now() >= state.anchor && !this.blocked && !this.playPending &&
+        (this.movie?.service !== 'netflix' || this.v.paused)) this.tryPlay();
     this.report(true);
   }
 
@@ -229,13 +228,8 @@ export class SyncPlayer {
       .catch(err => {
         if (!current()) return;
         if (err && err.name === 'NotAllowedError') {
-          // Browser blocked sound before a click; play muted so the picture stays in sync.
-          if (!media.muted) {
-            media.muted = true;
-            this.autoMuted = true;
-            this.onBlocked && this.onBlocked('muted');
-            return media.play().catch(() => { if (current()) { this.blocked = true; this.onBlocked && this.onBlocked('blocked'); } });
-          }
+          // An expired autoplay grant must not silently change the viewer's
+          // sound preference after a long pause. Ask for a new gesture instead.
           this.blocked = true;
           this.onBlocked && this.onBlocked('blocked');
         }
@@ -343,14 +337,14 @@ export class SyncPlayer {
       }
 
       if (commandSeek || !this.lastHardSeek || sinceSeek > 3 || (sinceSeek > 1.2 && v.readyState >= 3)) {
-        if (v.isAdapter && !v.paused && !this.aligned) v.pause();
+        if (v.isAdapter && this.movie.service !== 'netflix' && !v.paused && !this.aligned) v.pause();
         // A large latency allowance can land a paused Apple player beyond its seek threshold
         // forever. Keep compensation inside that threshold and let play() run during the seek.
         const compensation = v.isAdapter ? Math.min(this.seekLatency, hardSeek / 2, 1) : Math.min(this.seekLatency, hardSeek / 2, 0.25);
         this.seekTo(target + compensation, 'seek');
         this.setRate(1);
       }
-      if ((!v.isAdapter || prof.settle) && v.paused && !this.blocked) this.tryPlay();
+      if ((!v.isAdapter || prof.settle || this.movie.service === 'netflix') && v.paused && !this.blocked) this.tryPlay();
       return;
     }
     if (v.paused && !this.blocked) this.tryPlay();
@@ -396,7 +390,11 @@ export class SyncPlayer {
     const v = this.v;
     if (!this.movie || v.isAdapter) return;
     const visible = document.visibilityState === 'visible';
-    if (!visible || v.paused || v.seeking || v.readyState < 3) { this.vfCheck = null; return; }
+    if (!visible || v.paused || v.seeking || v.readyState < 3) {
+      this.vfCheck = null;
+      this.badChecks = 0;
+      return;
+    }
     this.watchFrames(v);
     const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
     const frames = q ? q.totalVideoFrames : v.webkitDecodedFrameCount;
@@ -405,9 +403,10 @@ export class SyncPlayer {
     const decoded = (frames || 0) - this.vfCheck.frames;
     const shown = this.presented - this.vfCheck.presented;
     this.vfCheck = { t: v.currentTime, frames: frames || 0, presented: this.presented };
-    if (shown > 5 || decoded > 5) this.sawPicture = true;
-    // no picture at all: the video track has no size, or nothing was decoded or shown for a while
-    const bad = v.videoWidth === 0 || (!this.sawPicture && shown === 0 && (frames == null || decoded === 0));
+    // Check for a later freeze too. When the browser exposes no frame
+    // counters, dimensions are the only signal this check can use.
+    const canMeasureFrames = frames != null || !!v.requestVideoFrameCallback;
+    const bad = v.videoWidth === 0 || (canMeasureFrames && shown <= 0 && decoded <= 0);
     this.badChecks = bad ? (this.badChecks || 0) + 1 : 0;
     const failed = this.badChecks >= 2;
     if (failed !== this.videoFailed) { this.videoFailed = failed; this.onChange(); this.report(true); }

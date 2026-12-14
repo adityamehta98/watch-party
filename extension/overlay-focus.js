@@ -12,10 +12,19 @@ var WpOverlayFocus = {
       if (!owned) last = null;
     }, true);
     target.addEventListener('focusin', event => {
-      if (inside(event)) { last = root.activeElement || last; return; }
+      if (inside(event)) {
+        if (active() && root.getElementById('chat')?.contains(root.activeElement)) owned = true;
+        last = root.activeElement || last;
+        return;
+      }
       // Netflix moves focus to a named player control as it fades; relatedTarget is not
       // evidence of user intent. Only an outside pointer action releases ownership.
-      if (owned && active()) { restore(); defer(restore); }
+      if (owned && active() && host.isConnected && doc.hasFocus()) {
+        // Do not let the player's focus handlers run after we reclaim the input:
+        // they can immediately focus their controls again during the same event.
+        event.stopImmediatePropagation();
+        restore(); defer(restore);
+      }
     }, true);
     root.addEventListener('focusout', () => defer(restore));
     target.addEventListener('keydown', event => {

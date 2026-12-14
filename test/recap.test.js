@@ -7,6 +7,7 @@ const { Room } = require('../server/room');
 function fixture(t, { llmKey = 'llm-key', lines = [{ t: 5, text: 'Ana finds the map.' }, { t: 70, text: 'They leave the city at night.' }], reply = 'Ana found a map and the group left the city.' } = {}) {
   const room = new Room({ config: { adminKey: 'admin-secret', roomKey: 'guestsecretkey1234', room: { requireApproval: false, aiFeatures: true } }, library: { list: () => ({ items: [] }) } });
   t.after(() => room.shutdown());
+  clearInterval(room.timer); // A periodic observatory update is unrelated to recap routing.
   const ws = () => ({ readyState: 1, sent: [], send(s) { this.sent.push(JSON.parse(s)); }, close() {} });
   const host = room.hello(ws(), 'host', 'admin-secret', { clientId: 'host0001', name: 'Host' }, {});
   const late = room.hello(ws(), 'guest', 'guestsecretkey1234', { clientId: 'late0001', name: 'Late' }, { session: 'late' });

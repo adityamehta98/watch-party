@@ -14,7 +14,7 @@ function wpServiceOf(hostname) {
 }
 if (typeof self !== 'undefined') self.wpServiceOf = wpServiceOf;
 // the sites (and their sign-in pages) the "watch here" window may show inside itself
-var WP_SERVICE_DOMAINS = ['netflix.com', 'primevideo.com', 'amazon.com', 'hulu.com', 'peacocktv.com', 'crunchyroll.com',
+var WP_SERVICE_DOMAINS = ['youtube.com', 'youtu.be', 'netflix.com', 'primevideo.com', 'amazon.com', 'hulu.com', 'peacocktv.com', 'crunchyroll.com',
   'paramountplus.com', 'max.com', 'hbomax.com', 'disneyplus.com', 'apple.com'];
 if (typeof self !== 'undefined') self.WP_SERVICE_DOMAINS = WP_SERVICE_DOMAINS;
 

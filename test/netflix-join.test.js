@@ -13,7 +13,7 @@ function screen({ gate = false, pathname = '/watch/12345', nativeLink = false, s
   let now = epoch, pin = gate, hardLoads = 0, navigationCount = 0, routerWorks = true, observer = () => {};
   let timerId = 0;
   const timeouts = new Map();
-  const intervals = [], messages = [], incoming = [], events = new Map(), videoEvents = new Map();
+  const intervals = [], messages = [], commands = [], incoming = [], events = new Map(), videoEvents = new Map(), documentEvents = new Map();
   const location = new URL('https://www.netflix.com' + pathname);
   location.assign = () => { hardLoads++; pin = true; };
   const video = { readyState: 4, duration: 7200, currentTime: 480, paused, playbackRate: 1, volume: 1, muted: false,
@@ -23,7 +23,11 @@ function screen({ gate = false, pathname = '/watch/12345', nativeLink = false, s
     play: async () => { if (video.paused) { video.paused = false; emitVideo('play'); } },
     pause: () => { if (!video.paused) { video.paused = true; emitVideo('pause'); } } };
   function emitVideo(type) { for (const fn of videoEvents.get(type) || []) fn({ type, target: video }); }
-  const route = () => { navigationCount++; if (!routerWorks) location.pathname = '/browse'; };
+  const route = () => {
+    navigationCount++;
+    if (!routerWorks) location.pathname = '/browse';
+    else if (location.pathname.startsWith('/watch/')) emitVideo('loadedmetadata');
+  };
   const window = {
     addEventListener(name, fn) { if (!events.has(name)) events.set(name, []); events.get(name).push(fn); },
     dispatchEvent(event) { for (const fn of events.get(event.type) || []) fn(event); },
@@ -46,7 +50,7 @@ function screen({ gate = false, pathname = '/watch/12345', nativeLink = false, s
     PopStateEvent: class { constructor(type, value) { this.type = type; Object.assign(this, value); } },
     history: { state: {}, pushState(state, _, url) { this.state = state; location.pathname = url; } },
     document: {
-      title: 'Test movie - Netflix', addEventListener() {},
+      title: 'Test movie - Netflix', addEventListener(type, listener) { documentEvents.set(type, listener); },
       querySelector(selector) {
         if (selector === 'video') return pin ? null : video;
         if (selector === '[data-uia="video-title"]') return { textContent: 'Akka · E1 The Sisterhood' };
@@ -68,7 +72,7 @@ function screen({ gate = false, pathname = '/watch/12345', nativeLink = false, s
   });
   for (const name of ['services', 'service-navigation', 'netflix-main']) vm.runInContext(read(`extension/${name}.js`), context);
   vm.runInContext(read('extension/service.js').split('// ------------------------------------------------ the party\'s buttons')[0], context);
-  return { context, location, messages, video,
+  return { context, location, messages, commands, video,
     get now() { return now; },
     onSend(fn) { observer = fn; },
     fromExtension(message) { window.postMessage({ source: 'wp-ext', ...message }); },
@@ -84,7 +88,28 @@ function screen({ gate = false, pathname = '/watch/12345', nativeLink = false, s
       }
     },
     emitVideo,
-    command(cmd) { for (const listener of incoming) listener({ wp: 'cmd', cmd }, { id: 'test-extension' }, () => {}); },
+    autoSkip() { window.dispatchEvent(new Event('wp-auto-skip')); },
+    nativeSkip() { window.dispatchEvent({ type: 'click', isTrusted: true, target: {
+      closest: () => ({ getAttribute: name => name === 'data-uia' ? 'player-skip-intro' : 'Skip Intro' }),
+    } }); },
+    nativeEpisode(pathname, duration, { startsPaused = false, deferMedia = false } = {}) {
+      const row = { matches: () => false, getAttribute: () => '' };
+      documentEvents.get('click')({ isTrusted: true, target: { closest: () => row } });
+      location.pathname = pathname;
+      if (!deferMedia) this.loadEpisode(duration, startsPaused);
+    },
+    loadEpisode(duration, startsPaused = false) {
+      video.duration = duration;
+      video.currentTime = 3;
+      video.paused = startsPaused;
+      emitVideo('loadedmetadata');
+    },
+    nativePauseButton() {
+      const button = { matches: selector => selector === '[data-uia="control-pause"]', getAttribute: name => name === 'aria-label' ? 'Pause' : '' };
+      documentEvents.get('click')({ isTrusted: true, target: { closest: selector => selector.includes('a[href') ? null : button } });
+      video.pause();
+    },
+    command(cmd) { commands.push(cmd); for (const listener of incoming) listener({ wp: 'cmd', cmd }, { id: 'test-extension' }, () => {}); },
     navigate(url, sender = 'test-extension') { for (const listener of incoming) listener({ wp: 'navigate', url }, { id: sender }, () => {}); },
     unlock(destination = '/browse') { pin = false; location.pathname = destination; },
     lock(destination = '/profiles') { pin = true; location.pathname = destination; },
@@ -149,6 +174,7 @@ function roomFlow(t, { paused, spinner, embedded, transportMs = 0 }) {
   const room = new Room({ config: { roomKey: 'testroomsecret1234', room: { autoWait: false } }, library: {} });
   t.after(() => room.shutdown());
   const participants = [], selections = [], navigationRequests = [], held = new Set(), wire = [];
+  let hostSendMode = '';
   const deliver = fn => transportMs ? wire.push({ at: Date.now() + transportMs, fn }) : fn();
   const background = vm.createContext({ URL, Date, console, parties: participants, rebindDocks() {},
     post: (port, message) => port.postMessage(message) });
@@ -169,16 +195,35 @@ function roomFlow(t, { paused, spinner, embedded, transportMs = 0 }) {
       perms: { playback: true }, ws: { readyState: 1, send(raw) {
         const message = JSON.parse(raw);
         deliver(() => {
-          if (message.type === 'movie') { context.S.movie = message.movie; context.player.setMovie(message.movie); }
+          if (message.type === 'movie') {
+            const previous = context.S.movie;
+            context.S.movie = message.movie;
+            context.bringAlong(message.movie);
+            context.player.setMovie(message.movie);
+            if (embedded && previous && !previous.browsing && previous.url !== message.movie.url) {
+              // The theater's stage report navigates changed titles in the existing service frame.
+              context.setTimeout(() => {
+                const remote = context.remote;
+                if (context.S.movie.url === message.movie.url && !remote.signingIn && remote.pageUrl !== message.movie.url) {
+                  page.navigate(message.movie.url);
+                }
+              }, 30);
+            }
+          }
           if (message.type === 'state') { context.S.state = message.state; context.player.setState(message.state); }
         });
       } } };
     room.clients.set(client.id, client);
     Object.assign(context, { isHost: !index, isTheater: embedded, isCustom: () => false, kindOf: movie => movie?.kind, serviceName: () => 'Netflix',
       canControl: () => true, noPerm() {}, renderNotice() {}, scheduleUi() {},
-      S: { movie: null, state: null }, reachedTitle: false, PLATFORM: { device: 'desktop' }, toast() {}, roomNow: () => Date.now(),
+      S: { movie: null, state: null, netflixExternal: !embedded }, reachedTitle: false, PLATFORM: { device: 'desktop' }, toast() {}, roomNow: () => Date.now(),
       theaterPost: message => { if (message.wpTheater === 'goto') { navigationRequests.push(message.url); page.navigate(message.url); } },
-      conn: { clock: { now: () => Date.now() }, send(message) { if (message.type === 'select-url') selections.push({ index, message }); deliver(() => room.onMessage(client, message)); } },
+      conn: { clock: { now: () => Date.now() }, send(message) {
+        if (!index && hostSendMode) return hostSendMode === 'unacknowledged';
+        if (message.type === 'select-url') selections.push({ index, message });
+        deliver(() => room.onMessage(client, message));
+        return true;
+      } },
     });
     vm.runInContext(read('public/js/media.js').replace(/^export /gm, '') + '\nglobalThis.remote = new RemoteMedia({ onInfo() {} });', context);
     vm.runInContext(read('public/js/sync.js').replace(/^export /gm, ''), context);
@@ -187,7 +232,8 @@ function roomFlow(t, { paused, spinner, embedded, transportMs = 0 }) {
     vm.runInContext(app.slice(app.indexOf('function predict('), app.indexOf('const staleOwnEcho =')) +
       app.slice(app.indexOf('function onRemoteUserAction('), app.indexOf('// The host tells the room the real title')) +
       '\nremote.onUser = onRemoteUserAction;', context);
-    vm.runInContext(follow + '\n' + keep, context);
+    const bringAlong = app.slice(app.indexOf('let lastMovieUrl ='), app.indexOf('// Phones following a streaming service'));
+    vm.runInContext(follow + '\n' + bringAlong + '\n' + keep, context);
     context.window.addEventListener('message', event => {
       const message = event.data;
       if (message?.source === 'wp-ext' && message.type === 'status') context.maybeFollowTab();
@@ -201,6 +247,7 @@ function roomFlow(t, { paused, spinner, embedded, transportMs = 0 }) {
   }
   room.selectUrl(room.clients.get('hostclient'), 'https://www.netflix.com/browse', true, { browsing: true });
   return { room, host, guest, selections, navigationRequests,
+    holdHostSends(mode) { hostSendMode = mode; },
     holdHostReports(value) { if (value) held.add(0); else held.delete(0); },
     tick(ms, step = 250) {
       for (let at = 0; at < ms; at += step) {
@@ -211,7 +258,58 @@ function roomFlow(t, { paused, spinner, embedded, transportMs = 0 }) {
     } };
 }
 
+for (const mode of ['disconnected', 'unacknowledged']) {
+  test(`a Netflix episode selected while the socket is ${mode} is shared after reconnecting`, t => {
+    const flow = roomFlow(t, { paused: true, spinner: false, embedded: true });
+    flow.tick(4000); flow.guest.unlock(); flow.tick(20000);
+    flow.holdHostSends(mode);
+    flow.host.nativeEpisode('/watch/45678', 1450);
+    flow.tick(2000);
+    assert.match(flow.room.movie.url, /\/12345$/);
+    if (mode === 'unacknowledged') flow.host.context.resetServiceSync();
+    flow.holdHostSends('');
+    flow.tick(2000);
+    assert.match(flow.room.movie.url, /\/45678$/);
+    assert.equal(flow.guest.location.pathname, '/watch/45678');
+  });
+}
+
+test('service metadata ignores the previous route and retries after a dropped send', () => {
+  const app = require('./app-source');
+  const start = app.indexOf('function maybeSendMeta()');
+  const st = { title: 'Previous title', url: 'https://www.netflix.com/watch/1' };
+  const remote = { st, isAdapter: true, duration: 1200 };
+  const context = vm.createContext({ isHost: true, M: remote, remote,
+    S: { movie: { id: 'new', kind: 'service', url: 'https://www.netflix.com/watch/2' } },
+    canonicalUrl: url => url, kindOf: movie => movie.kind,
+    conn: { send: () => assert.fail('Unexpected stale metadata') } });
+  vm.runInContext(app.slice(start, app.indexOf('setInterval(maybeSendMeta', start)), context);
+  context.maybeSendMeta();
+  st.url = context.S.movie.url; st.title = 'Current title';
+  context.conn.send = () => false;
+  context.maybeSendMeta();
+  assert.equal(context.S.metaSent, undefined);
+  let sends = 0;
+  context.conn.send = message => { sends++; assert.equal(message.title, 'Current title'); return true; };
+  context.maybeSendMeta(); context.maybeSendMeta();
+  assert.equal(sends, 1);
+});
+
 for (const embedded of [false, true]) {
+  test(`an explicitly picked Netflix episode starts playing through Netflix's initially paused frame (embedded ${embedded})`, t => {
+    const flow = roomFlow(t, { paused: true, spinner: false, embedded });
+    flow.tick(4000); flow.guest.unlock(); flow.tick(12000);
+    assert.equal(flow.room.state.playing, false, 'an unselected paused player stays paused');
+    flow.host.nativeEpisode('/watch/45678', 1450, { startsPaused: true });
+    flow.tick(2400, 20);
+    assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/45678');
+    assert.equal(flow.room.state.playing, true);
+    assert.equal(flow.host.video.paused, false);
+    assert.equal(flow.guest.video.paused, false, 'the guest starts the new episode');
+    assert.equal(flow.host.navigations, 0);
+    assert.equal(flow.guest.hardLoads, 0);
+  });
+
   test(`PIN recovery reaches the host title within one second (embedded ${embedded})`, t => {
     const flow = roomFlow(t, { paused: true, spinner: false, embedded });
     flow.tick(4000);
@@ -259,6 +357,34 @@ test('a brief pause/play blip and pauses caused by seeking are still filtered', 
   assert.equal(host.messages.filter(m => m.wp === 'user' && m.action === 'pause').length, 0);
 });
 
+test('Netflix intro skips publish the settled destination, never the temporary zero', () => {
+  const host = screen(); host.tick(3000); host.messages.length = 0;
+  host.autoSkip();
+  host.video.currentTime = 0; host.video.readyState = 2; host.video.seeking = true;
+  host.emitVideo('seeking'); host.tick(500);
+  assert.equal(host.messages.filter(m => m.wp === 'user' && m.action === 'seek').length, 0);
+  assert.ok(host.messages.some(m => m.wp === 'status' && m.st.hold), 'room correction waits for the native skip');
+  host.video.currentTime = 95; host.video.seeking = false; host.video.readyState = 4; host.emitVideo('seeked');
+  const seek = host.messages.filter(m => m.wp === 'user' && m.action === 'seek').at(-1);
+  assert.equal(seek.t, 95);
+});
+
+test('an intro skip immediately after a room seek is not mistaken for that old command', () => {
+  const host = screen(); host.tick(3000);
+  host.command({ op: 'seek', t: 0 });
+  host.messages.length = 0; host.autoSkip();
+  host.video.currentTime = 0; host.emitVideo('seeking');
+  host.video.currentTime = 95; host.emitVideo('seeked');
+  assert.equal(host.messages.filter(m => m.wp === 'user' && m.action === 'seek').at(-1).t, 95);
+});
+
+test('a manually clicked intro skip also supersedes an earlier room seek', () => {
+  const host = screen(); host.tick(3000); host.command({ op: 'seek', t: 0 }); host.messages.length = 0;
+  host.nativeSkip(); host.video.currentTime = 0; host.emitVideo('seeking');
+  host.video.currentTime = 95; host.emitVideo('seeked');
+  assert.equal(host.messages.filter(m => m.wp === 'user' && m.action === 'seek').at(-1).t, 95);
+});
+
 test('a player pause during buffering is not published before it recovers', () => {
   const host = screen(); host.tick(3000);
   host.video.readyState = 2; host.video.pause(); host.tick(600, 10);
@@ -272,6 +398,85 @@ test('the host publishes a newly loaded title within 750ms', t => {
   flow.tick(750, 10);
   assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/12345');
   assert.equal(flow.room.movie.browsing, false);
+});
+
+for (const embedded of [false, true]) {
+  test(`a Netflix episode picked in native controls reaches the guest (embedded ${embedded})`, t => {
+    const flow = roomFlow(t, { paused: true, spinner: false, embedded });
+    flow.tick(4000); flow.guest.unlock(); flow.tick(20000);
+    assert.equal(flow.guest.location.pathname, '/watch/12345');
+    flow.host.nativeEpisode('/watch/45678', 1450);
+    flow.tick(2000);
+    assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/45678', 'a shorter episode is not classified as an ad from the previous episode');
+    assert.equal(flow.guest.location.pathname, '/watch/45678');
+    assert.equal(flow.guest.navigations, 2);
+    assert.equal(flow.guest.hardLoads, 0);
+  });
+
+  test(`Netflix keeps the old episode's position and sync commands out of the new episode (embedded ${embedded})`, t => {
+    const flow = roomFlow(t, { paused: false, spinner: false, embedded, transportMs: 60 });
+    flow.tick(4000); flow.guest.unlock(); flow.tick(12000);
+    const previous = flow.room.movie.url;
+    flow.host.commands.length = 0;
+    flow.host.nativeEpisode('/watch/45678', 7200, { deferMedia: true });
+    flow.host.command({ op: 'pause', url: previous });
+    flow.host.command({ op: 'seek', t: 900, url: previous });
+    flow.tick(700, 20);
+    assert.equal(flow.room.movie.url, previous, 'the previous episode is still supplying the video');
+    assert.equal(flow.host.video.paused, false);
+    assert.ok(flow.host.video.currentTime < 600);
+
+    flow.host.commands.length = 0;
+    flow.host.loadEpisode(7200);
+    flow.tick(1500, 20);
+    const pick = flow.selections.at(-1).message;
+    assert.equal(pick.url, 'https://www.netflix.com/watch/45678');
+    assert.ok(pick.position < 6);
+    assert.equal(flow.room.state.playing, true);
+    assert.equal(flow.host.video.paused, false);
+    assert.equal(flow.host.commands.some(cmd => cmd.op === 'pause' || cmd.op === 'seek' && cmd.t > 15), false);
+    assert.equal(flow.host.navigations, 0);
+    assert.equal(flow.guest.hardLoads, 0);
+  });
+}
+
+test('a deliberate pause while the selected Netflix episode is loading takes precedence', t => {
+  const flow = roomFlow(t, { paused: false, spinner: false, embedded: true });
+  flow.tick(4000); flow.guest.unlock(); flow.tick(12000);
+  flow.host.nativeEpisode('/watch/45678', 1450, { deferMedia: true });
+  flow.host.nativePauseButton();
+  flow.host.loadEpisode(1450, true);
+  flow.tick(2400, 20);
+  assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/45678');
+  assert.equal(flow.room.state.playing, false);
+  assert.equal(flow.host.video.paused, true);
+  assert.equal(flow.guest.video.paused, true, 'the guest follows the deliberate pause');
+});
+
+test('Netflix local guest autoplay cannot replace the room episode and a queued advance targets the exact episode', t => {
+  const flow = roomFlow(t, { paused: true, spinner: false, embedded: false });
+  flow.tick(4000); flow.guest.unlock(); flow.tick(20000);
+  flow.guest.location.pathname = '/watch/23456'; // Netflix got there ahead of the host.
+  flow.guest.video.currentTime = 3;
+  flow.tick(1200);
+  assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/12345');
+  flow.guest.command({ op: 'next', url: 'https://www.netflix.com/watch/23456' });
+  flow.tick(1200);
+  assert.equal(flow.guest.navigations, 1, 'a late next command must leave the already-correct player alone');
+  flow.host.location.pathname = '/watch/23456';
+  flow.host.video.currentTime = 4;
+  flow.tick(2000);
+  assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/23456');
+  assert.equal(flow.guest.location.pathname, '/watch/23456');
+});
+
+test('a guest can still deliberately select a Netflix episode after joining', t => {
+  const flow = roomFlow(t, { paused: true, spinner: false, embedded: false });
+  flow.tick(4000); flow.guest.unlock(); flow.tick(20000);
+  flow.guest.nativeEpisode('/watch/34567', 1450);
+  flow.tick(2000);
+  assert.equal(flow.room.movie.url, 'https://www.netflix.com/watch/34567');
+  assert.equal(flow.host.location.pathname, '/watch/34567');
 });
 
 test('pause reaches the guest within 200ms with 50ms latency on each network leg', t => {
