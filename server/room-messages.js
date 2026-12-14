@@ -2,6 +2,8 @@
 // Room.onMessage: one case per message type a browser can send. `this` is the Room.
 const crypto = require('crypto');
 const services = require('./services');
+const cameraRelay = require('./camera-relay');
+const { isChatImage } = require('./chat-image');
 const { randKey, PERMS, REACTIONS, START_DELAY_MS, cleanName } = require('./room');
 
 function onMessage(client, msg) {
@@ -46,6 +48,7 @@ function onMessage(client, msg) {
     }
     case 'notification': {
       if (!/^[A-Za-z0-9_-]{6,64}$/.test(msg.id || '')) return;
+      this.pruneNotifications();
       const owner = this.notificationOwner(client);
       if (this.notifications.some(entry => entry.owner === owner && entry.id === msg.id)) return;
       const text = String(msg.text || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 500);
@@ -134,7 +137,10 @@ function onMessage(client, msg) {
     }
     case 'chat': {
       if (!isHost && !client.perms.chat) return this.send(client.ws, { type: 'error', code: 'no-permission', perm: 'chat' });
-      const text = String(msg.text || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, 500);
+      const value = String(msg.text || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim();
+      const image = isChatImage(value);
+      if (/^data:/i.test(value) && !image) return this.send(client.ws, { type: 'toast', kind: 'error', text: 'This image could not be sent. Paste a smaller image and try again.' });
+      const text = image ? value : value.slice(0, 500);
       if (!text) return;
       const m = { id: randKey(8), from: client.id, name: client.name, host: isHost, text, ts: Date.now(),
         movieId: this.movie?.id || null, position: this.movie ? Math.round(this.currentPosition() * 10) / 10 : null };
@@ -157,6 +163,7 @@ function onMessage(client, msg) {
     case 'media': {
       const cam = !!msg.cam, mic = !!msg.mic;
       if ((cam || mic) && !isHost && !client.perms.camera) {
+        cameraRelay.stop(this, client);
         this.send(client.ws, { type: 'force-media-off' });
         client.media = { cam: false, mic: false };
       } else client.media = { cam, mic };
@@ -164,12 +171,9 @@ function onMessage(client, msg) {
       this.broadcastPeople(true);
       return;
     }
-    case 'rtc': {
-      const target = this.clients.get(msg.to);
-      if (!target || !target.admitted) return;
-      this.send(target.ws, { type: 'rtc', from: client.id, data: msg.data });
-      return;
-    }
+    case 'camera-start':
+    case 'camera-resync':
+    case 'camera-stop': return cameraRelay.message(this, client, msg);
     case 'rename': {
       const name = cleanName(msg.name);
       if (!name || name === client.name) return;
@@ -232,7 +236,7 @@ function onMessage(client, msg) {
         return;
       }
       case 'select-movie': return this.selectMovie(client, msg.id);
-      case 'select-url': return this.selectUrl(client, msg.url, !!msg.inTabs, { browsing: !!msg.browsing, follow: !!msg.follow, advanceFrom: msg.advanceFrom, custom: !!msg.custom, strict: msg.strict !== false, title: msg.title, launchTitle: msg.launchTitle, playbackRef: msg.playbackRef, duration: msg.duration, position: msg.position, playing: !!msg.playing });
+      case 'select-url': return this.selectUrl(client, msg.url, !!msg.inTabs, { browsing: !!msg.browsing, follow: !!msg.follow, advanceFrom: msg.advanceFrom, previousUrl: msg.previousUrl, custom: !!msg.custom, strict: msg.strict !== false, title: msg.title, launchTitle: msg.launchTitle, playbackRef: msg.playbackRef, duration: msg.duration, position: msg.position, playing: !!msg.playing });
       case 'select-anime': return this.limitedTask(client, 'anime-resolve', () => this.selectAnime(client, msg), { interval: 500 });
       case 'find-subtitles': return this.findSubtitles(client, msg);
       case 'select-catalog': return this.selectCatalog(client, msg);
@@ -318,6 +322,7 @@ function onMessage(client, msg) {
       if (target) {
         target.perms = perms;
         this.send(target.ws, { type: 'perms', perms, changed: msg.perm, value: !!msg.value });
+        if (msg.perm === 'camera' && !msg.value) cameraRelay.stop(this, target);
         if (msg.perm === 'camera' && !msg.value && (target.media.cam || target.media.mic)) {
           this.send(target.ws, { type: 'force-media-off' });
           target.media = { cam: false, mic: false };

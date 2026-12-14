@@ -2,8 +2,10 @@
 // The watch party room: who is here, what they may do, and the shared playback timeline.
 const crypto = require('crypto');
 const services = require('./services');
+const { ARTWORK_VERSION } = require('./netflix-artwork');
 const { wpPlaybackPoster } = require('../extension/services');
 const anime = require('./anime');
+const cameraRelay = require('./camera-relay');
 
 const PERMS = ['playback', 'chat', 'react', 'camera'];
 const REACTIONS = ['😂', '😮', '😍', '👏', '🔥', '😱', '😢', '💀', '❤️', '👀'];
@@ -81,11 +83,12 @@ class Room {
     let client = null;
     let floodStart = Date.now(), floodCount = 0, floodBytes = 0;
     const helloTimer = setTimeout(() => { if (!client) ws.close(4005, 'no-hello'); }, 10000);
-    ws.on('message', raw => {
+    ws.on('message', (raw, binary) => {
       const now = Date.now();
       if (now - floodStart > 1000) { floodStart = now; floodCount = 0; floodBytes = 0; }
       floodBytes += Buffer.byteLength(raw);
       if (++floodCount > 300 || floodBytes > 1024 * 1024) { ws.close(4006, 'flood'); return; }
+      if (binary) { cameraRelay.packet(this, client, raw); return; }
       let msg;
       try { msg = JSON.parse(raw); } catch { return; }
       if (!msg || typeof msg.type !== 'string') return;
@@ -120,7 +123,8 @@ class Room {
     if (old) { this.send(old.ws, { type: 'replaced' }); try { old.ws.close(4000, 'replaced'); } catch {} this.leave(old, true); }
     const perms = role === 'host' ? Object.fromEntries(PERMS.map(p => [p, true])) : { ...this.settings.defaults, ...((mem && mem.perms) || {}) };
     const client = {
-      id, name, role, ws, key, perms, session: ctx.session || '', iceFor: ctx.iceFor || (() => []), relayOnlyFor: ctx.relayOnly || (() => true), ip: ctx.ip || '',
+      id, name, role, ws, key, perms, session: ctx.session || '', ip: ctx.ip || '',
+      windowId: role === 'host' && typeof msg.windowId === 'string' ? msg.windowId : null,
       // nativeHls: Safari / iPhone / iPad, the only browsers that play the stream with their own HLS player
       capabilities: { hls: !!msg.capabilities?.hls, mse: !!msg.capabilities?.mse, nativeHls: !!(msg.capabilities?.hls && msg.capabilities?.nativeHlsPreferred) },
       admitted: role === 'host' || !this.settings.requireApproval || !!(mem && mem.admitted),
@@ -159,9 +163,11 @@ class Room {
       notifications: this.notificationHistory(client), notificationSession: this.notificationSession,
       settings: this.publicSettings(client.role === 'host'),
       ...(this.animeHistory ? { animeHistory: this.animeHistory.list(), animeContinueHidden: this.animeHistory.hidden(), playbackHistory: this.animeHistory.playbackList() } : {}),
-      iceServers: client.iceFor(), relayOnly: client.relayOnlyFor(), reactions: REACTIONS, serverTime: Date.now(),
+      reactions: REACTIONS, serverTime: Date.now(),
+      cameraTransport: 'websocket-webm-v1',
       build: require('./assets').build(),
     });
+    this.refreshMediaForNewViewer(client);
     if (client.role === 'host') { this.fillAnimePosters(); this.fillNetflixCards(); }
     this.broadcast({ type: 'peer-join', peer: { id: client.id, name: client.name, media: client.media } }, client);
     if (this.recentLeft.has(client.id)) { clearTimeout(this.recentLeft.get(client.id)); this.recentLeft.delete(client.id); isReconnect = true; }
@@ -169,8 +175,22 @@ class Room {
     this.broadcastPeople(true);
   }
 
+  refreshMediaForNewViewer(client) {
+    if (this.mediaJoinTimer || !this.admitted().some(peer => peer !== client && (peer.cameraRelay || peer.micRelay))) return;
+    // A decoder needs fresh WebM headers. Group simultaneous admissions so
+    // existing publishers restart once while the new viewers join.
+    this.mediaJoinTimer = setTimeout(() => {
+      this.mediaJoinTimer = null;
+      if (this.admitted().length < 2) return;
+      for (const peer of this.admitted()) {
+        if (peer.cameraRelay || peer.micRelay) this.send(peer.ws, { type: 'camera-restart' });
+      }
+    }, 350);
+  }
+
   leave(client, silent) {
     if (this.clients.get(client.id) !== client) return;
+    cameraRelay.stop(this, client);
     this.clients.delete(client.id);
     client.closed = true;
     clearTimeout(client.ytTimer);
@@ -190,13 +210,6 @@ class Room {
   hasAdmittedIp(ip) { return !!ip && this.admitted().some(c => c.role !== 'host' && c.ip === ip); }
   hasAdmittedSession(session) { return !!session && this.admitted().some(c => c.role === 'guest' && c.session === session && c.ws.readyState === 1); }
 
-  updateIce() {
-    const key = JSON.stringify([...new Set(this.admitted().map(c => JSON.stringify([c.iceFor(), c.relayOnlyFor()])))].sort());
-    if (key === this.lastIceKey) return;
-    this.lastIceKey = key;
-    for (const c of this.admitted()) this.send(c.ws, { type: 'ice', iceServers: c.iceFor(), relayOnly: c.relayOnlyFor() });
-  }
-
   send(ws, msg) {
     if (ws && ws.bufferedAmount > 2 * 1024 * 1024) { ws.terminate?.(); return; }
     if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(msg)); } catch {} }
@@ -207,6 +220,8 @@ class Room {
       if (c.ws.bufferedAmount > 2 * 1024 * 1024) { c.ws.terminate?.(); continue; }
       try { c.ws.send(s); } catch {}
     }
+    // Highlights observes outgoing state and reactions without owning delivery.
+    try { this.highlights?.record(msg); } catch { /* optional observer must not affect the room */ }
   }
   broadcastHosts(msg) {
     for (const c of this.clients.values()) if (c.role === 'host') this.send(c.ws, msg);
@@ -244,7 +259,11 @@ class Room {
     this.pushChat(m);
     this.broadcast({ type: 'chat', message: m });
   }
-  pushChat(m) { this.chat.push(m); if (this.chat.length > 200) this.chat.splice(0, this.chat.length - 200); }
+  pushChat(m) {
+    this.chat.push(m);
+    let size = this.chat.reduce((total, entry) => total + entry.text.length, 0);
+    while (this.chat.length > 200 || size > 512 * 1024) size -= this.chat.shift().text.length;
+  }
   toast(client, text, kind = 'info') { this.send(client.ws, { type: 'toast', kind, text }); }
 
   publicSettings(isHost) {
@@ -523,11 +542,13 @@ class Room {
       if (!opts.follow) this.toast(client, opts.custom ? 'That address can\'t be used. Paste the full https:// link of the page with the video.' : 'That link isn\'t from a supported service. Paste the link of the show or movie page.', 'error');
       return;
     }
+    if (opts.follow && info.service === 'netflix' && opts.previousUrl != null &&
+        (previous?.service !== 'netflix' || services.identify(opts.previousUrl)?.url !== previous.url)) return;
     const kind = info.service === 'youtube' && !inTabs ? 'youtube' : 'service';
     // a custom site is locked down in everyone's window (no pop-ups, no new tabs) unless the host turned that off
     const strict = info.service === 'custom' ? (opts.custom ? opts.strict !== false : !(this.movie && this.movie.strict === false)) : false;
     const id = 'u' + crypto.createHash('sha1').update(info.url + (info.service === 'custom' && !strict ? '#loose' : '')).digest('hex').slice(0, 11);
-    if (this.movie && this.movie.id === id) {
+    if (this.movie && this.movie.id === id && this.movie.kind === kind) {
       if (opts.launchTitle && this.movie.browsing && this.movie.launchTitle) {
         this.movie.playbackRef = this.cleanPlaybackRef(opts.playbackRef, opts.launchTitle);
         this.movie.launchId = randKey(16);
@@ -547,7 +568,10 @@ class Room {
     this.movie = { id, kind, service: info.service, playbackRef, serviceName: info.name, url: info.url, videoId: info.videoId || null, title: title || info.name, launchTitle, launchId: launchTitle ? randKey(16) : '', duration: Number(opts.duration) > 0 ? Number(opts.duration) : null, subs: [], browsing, by: client.name, strict, advanceFrom };
     this.broadcast({ type: 'movie', movie: this.publicMovie() });
     const pos = Math.max(0, Number(opts.position) || 0);
-    this.setState({ movieId: id, playing: !!opts.playing && pos >= 0, position: pos, anchor: Date.now() + (opts.playing ? 300 : 0) }, { by: client.name, action: 'load' });
+    // Netflix is already switching inside its own player. A future start
+    // would park the viewer who selected the title, producing a visible pause.
+    const delay = opts.playing && !(opts.follow && info.service === 'netflix') ? 300 : 0;
+    this.setState({ movieId: id, playing: !!opts.playing, position: pos, anchor: Date.now() + delay }, { by: client.name, action: 'load' });
     this.system(browsing ? `${client.name} is picking something on ${info.name}` : `Now showing ${title ? `"${title}"` : 'something'} on ${info.name}`);
   }
 
@@ -665,11 +689,11 @@ class Room {
       const st = c.status;
       return st && !st.blocked && now - (st.at || 0) < 5000;
     });
+    const waitsFor = c => !(c.noWaitUntil > now);
 
     const settle = this.movie.kind === 'file' ? 1500 : 4500;
     if (this.settings.autoWait && s.playing && now > s.anchor + settle) {
-      const stalled = watchers.filter(c => c.bufferingSince && now - c.bufferingSince > 1500 && now - c.lastWaitCause > 20000
-        && !(c.noWaitUntil && c.noWaitUntil > now));
+      const stalled = watchers.filter(c => waitsFor(c) && c.bufferingSince && now - c.bufferingSince > 1500 && now - c.lastWaitCause > 20000);
       if (stalled.length) {
         for (const c of stalled) {
           c.lastWaitCause = now;
@@ -682,14 +706,16 @@ class Room {
             this.send(c.ws, { type: 'toast', kind: 'info', text: 'Your connection keeps falling behind, so the movie no longer pauses for you. You\'ll catch up on your own.' });
           }
         }
+        const stillWaiting = stalled.filter(waitsFor);
+        if (!stillWaiting.length) return;
         this.waitStart = now;
-        this.state = { ...s, playing: false, position: this.currentPosition(now), anchor: now, seq: s.seq + 1, waiting: true, waitingFor: stalled.map(c => c.name) };
+        this.state = { ...s, playing: false, position: this.currentPosition(now), anchor: now, seq: s.seq + 1, waiting: true, waitingFor: stillWaiting.map(c => c.name) };
         this.broadcast({ type: 'state', state: this.state, by: null, action: 'wait', serverTime: now });
         return;
       }
     }
     if (s.waiting && !s.playing) {
-      const notReady = watchers.filter(c => c.status.seq !== s.seq || !c.status.loaded || !c.status.ready || c.status.buffering);
+      const notReady = watchers.filter(c => waitsFor(c) && (c.status.seq !== s.seq || !c.status.loaded || !c.status.ready || c.status.buffering));
       if ((!notReady.length && now - this.waitStart > 800) || now - this.waitStart > 30000) {
         this.setState({ playing: true, position: s.position, anchor: now + RESUME_DELAY_MS }, { action: 'resume' });
       } else {
@@ -722,7 +748,12 @@ class Room {
   }
 
   notificationOwner(client) { return client.role === 'host' ? 'host:' + client.id : 'guest:' + (client.session || client.id); }
+  pruneNotifications(now = Date.now()) {
+    const cutoff = now - 48 * 3600e3;
+    while (this.notifications[0]?.ts < cutoff) this.notifications.shift();
+  }
   notificationHistory(client) {
+    this.pruneNotifications();
     const owner = this.notificationOwner(client);
     return this.notifications.filter(entry => entry.owner === owner).map(({ owner: _owner, ...entry }) => entry);
   }
@@ -738,7 +769,7 @@ class Room {
     const entries = id ? [this.animeHistory.playbackEntries.get(id)] : this.animeHistory.playbackList();
     const now = Date.now();
     const missing = entries.filter(entry => entry?.service === 'netflix' && !entry.hidden &&
-      (!entry.netflix?.poster || (entry.netflix.episode && typeof entry.netflix.finalEpisode !== 'boolean') || now - (entry.netflix.checkedAt || 0) > 6 * 3600e3) &&
+      (!entry.netflix?.poster || entry.netflix.artworkVersion !== ARTWORK_VERSION || (entry.netflix.episode && typeof entry.netflix.finalEpisode !== 'boolean') || now - (entry.netflix.checkedAt || 0) > 6 * 3600e3) &&
       now - (this.netflixCardAttempts.get(entry.url) ?? -Infinity) > 15 * 60e3).slice(0, 6);
     if (!missing.length) return;
     this.fillingNetflixCards = true;
@@ -773,6 +804,7 @@ class Room {
   }
 
   shutdown() {
+    clearTimeout(this.mediaJoinTimer);
     clearInterval(this.timer); this.animeHistory?.flush();
     this.chat = []; this.notifications = []; this.bookmarks = []; this.memory.clear();
   }

@@ -37,7 +37,7 @@ test('the room observes chat and reaction positions read-only without changing b
   const room = new Room({ config: { adminKey: 'a-secret', roomKey: 'guestsecretkey1234', room: { requireApproval: false, aiFeatures: true } }, library: { list: () => ({ items: [] }) }, save() {} });
   t.after(() => room.shutdown());
   room.movie = { id: 'movie01', kind: 'file', file: '/m.mkv' };
-  const highlights = new Highlights({ ffmpeg: null, room });
+  const highlights = room.highlights = new Highlights({ ffmpeg: null, room });
   const seen = [];
   const original = room.broadcast; room.broadcast = function (m, e) { seen.push(m.type); return original.call(this, m, e); };
   room.broadcast({ type: 'state', state: { movieId: 'movie01', position: 300 } });

@@ -128,18 +128,6 @@ class Highlights {
     this.watched = new Map();   // movie id -> furthest position seen
     this.result = null;         // { movieId, clips, files }
     this.busy = false;
-    if (room) this.observe(room);
-  }
-
-  // Read-only tap on what the room already broadcasts (chat, reactions, playback state).
-  observe(room) {
-    if (room.__highlightsTap) return;
-    const original = room.broadcast, tap = msg => this.record(msg);
-    room.__highlightsTap = true;
-    room.broadcast = function (msg, except) {
-      try { tap(msg); } catch { /* observing must never affect the room */ }
-      return original.call(this, msg, except);
-    };
   }
 
   record(msg) {
@@ -232,4 +220,4 @@ class Highlights {
   }
 }
 
-module.exports = { Highlights, detectMoments, parseEbur128Line, loudnessSeries, cutClip, videoEncoder };
+module.exports = { Highlights, detectMoments, parseEbur128Line, videoEncoder };
