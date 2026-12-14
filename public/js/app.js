@@ -2,18 +2,19 @@
 import './emoji-picker.js';
 import { hideTuneIn, onAnimeResults, renderAnimeHistory, renderAnimeOverlay, renderAutoSkipBtn, saveAnimeProgress, savePlaybackProgress, showTuneInForMovie, tuneIn, updateAnimeSkip } from './ui/anime.js';
 import { closeYouTube, finishCatalogServiceLaunch, onCatalogResponse, onYouTubeEnded, onYtResults, openYouTube } from './ui/browse.js';
-import { applyPerms, buildCcMenu, noPerm, renderNotice, renderNowPlaying, scheduleUi, staleOwnEcho, subtitleTimingKey } from './ui/controls.js';
+import { applyPerms, buildCcMenu, noPerm, renderNotice, renderNowPlaying, scheduleUi, staleOwnEcho, subtitleTimingKey, updateWakeLock } from './ui/controls.js';
 import { $, M, PLAYBACK, S, app, canControl, clientId, conn, isHost, isNativeMovie, isTheater, key, kindOf, mediaFor, mesh, mode, player, rememberClientId, remote, set, stage, store, video, ytMedia } from './ui/core.js';
 import { animateHandoff, loadLibrary, loadLibrarySoon, openInvite, refreshInfo, refreshInfoSoon, renderLibrary, renderLibraryCurrent, renderSettings, updateJob } from './ui/host.js';
-import { bringAlong, checkExtensionUpdate, dockPushSoon, enterTheater, extProblem, maybeSendMeta, onDockMessage, onRemoteUserAction, openNetflixInParty, refreshExtensionPackage, renderServicePanel, renderServiceTiles, theaterReportSoon } from './ui/services.js';
-import { addChat, buildReactions, notificationCenter, renderBookmarks, renderCams, renderObservatory, renderPeople, renderPeopleDrift, scheduleReaction, setTab, stopLocal, toast } from './ui/social.js';
+import { bringAlong, checkExtensionUpdate, dockPushSoon, enterTheater, extProblem, maybeSendMeta, onDockMessage, onRemoteUserAction, openNetflixInParty, refreshExtensionPackage, renderServicePanel, renderServiceTiles, resetServiceSync, theaterReportSoon } from './ui/services.js';
+import { addChat, buildReactions, cancelLocalMediaRequests, getPeerAudio, notificationCenter, renderBookmarks, renderCams, renderObservatory, renderPeerAudio, renderPeople, renderPeopleDrift, scheduleReaction, setTab, stopLocal, toast } from './ui/social.js';
 import { addSubtitleTracks, checkCodecSupport, filePlayback, maybeFindSubtitles, movieSources, openFileSource, refreshFileSources, subtitles, syncAmbient, watchFileStart } from './ui/sources.js';
 import { initLiveCaptions } from './live-captions.js';
 import { RemoteMedia, YouTubeMedia } from './media.js';
 import { Connection } from './net.js';
+import { renderLocalMediaButtons } from './ui/social.js';
 import { PLATFORM } from './platform.js';
 import { SyncPlayer } from './player.js';
-import { Mesh } from './rtc.js';
+import { CameraRelay } from './camera-relay.js';
 
 // Installable shell: room HTML, invite URLs, media and messages always stay network-only.
 const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
@@ -46,11 +47,15 @@ function showDenied(title, text) {
 function start(name) {
   S.name = name;
   screen('loading');
-  set.conn(new Connection(key, () => ({ type: 'hello', clientId, name: S.name, capabilities: PLAYBACK })));
-  set.mesh(new Mesh({
+  set.conn(new Connection(key, () => ({ type: 'hello', clientId, windowId: S.windowId, name: S.name, capabilities: PLAYBACK })));
+  set.mesh(new CameraRelay({
+    getPeerAudio, renderPeerAudio, onLocalFailure: stopLocal, onLocalRetry: renderLocalMediaButtons,
     send: m => conn.send(m),
+    sendBinary: (packet, kind) => conn.sendBinary(packet, kind),
     onRemoteStream: (id, stream) => { S.remoteStreams.set(id, stream); renderCams(); },
     onPeerGone: id => { S.remoteStreams.delete(id); renderCams(); },
+    onVideoState: renderCams,
+    onError: error => toast(error.message, { kind: 'error', timeout: 8000 }),
   }));
   set.ytMedia(new YouTubeMedia($('#ytHost'), {
     loadCaptionMetadata: async videoId => {
@@ -60,6 +65,7 @@ function start(name) {
       return data;
     },
     captionPreference: () => store.get('wp.youtubeCaptions', { enabled: false, language: '' }),
+    qualityPreference: () => store.get('wp.youtubeQuality', 0),
     onCaptionsChange: () => { if (S.movie?.kind === 'youtube') buildCcMenu(); },
   }));
   set.remote(new RemoteMedia({ onInfo: () => {
@@ -69,7 +75,11 @@ function start(name) {
     openNetflixInParty();
   } }));
   remote.onProblem = extProblem;
-  remote.onLaunchResult = result => { if (result.error) toast(result.error, { kind: 'error', timeout: 12000 }); };
+  remote.onLaunchResult = result => {
+    S.catalogLaunch = result;
+    renderServicePanel(); theaterReportSoon();
+    if (result.error) toast(result.error, { kind: 'error', timeout: 12000 });
+  };
   remote.onUser = onRemoteUserAction;
   // the level set in Netflix & co's own player shows on the party's slider too (and is remembered)
   remote.onUserVolume = (v, muted) => { if (M !== remote) return; $('#volume').value = muted ? 0 : v; store.set('wp.volume', v); scheduleUi(); dockPushSoon(); };
@@ -91,13 +101,25 @@ function start(name) {
 
 function wire() {
   conn.on('status', s => {
+    if (s !== 'open') mesh.closeAll();
+    updateWakeLock();
     const pill = $('#connPill');
     pill.classList.toggle('ok', s === 'open');
     pill.classList.toggle('bad', s === 'reconnecting');
-    pill.querySelector('b').textContent = s === 'open' ? 'Connected' : s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
+    const label = s === 'open' ? 'Connected' : s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
+    pill.querySelector('b').textContent = label;
+    pill.title = label;
   });
   conn.on('clock', c => { if (c.rtt != null) $('#connPill').title = `Connected · ${Math.round(c.rtt)} ms round trip`; });
-  conn.on('pending', m => { rememberClientId(m.you); screen('pending'); });
+  conn.on('pending', m => {
+    if (S.me) {
+      S.me = null;
+      S.perms = {};
+      teardownMedia();
+    }
+    rememberClientId(m.you);
+    screen('pending');
+  });
   conn.on('denied', m => {
     const map = {
       removed: ['You were removed', 'The host removed you from this watch party.'],
@@ -114,6 +136,7 @@ function wire() {
     if (app.dataset.screen === 'denied') return;
     if (code === 4000) showDenied('Opened somewhere else', 'This watch party is open in another tab or window. Use that one, or reload here to move it back.');
     else if (code === 4004) showDenied('This link doesn\'t work anymore', 'The host may have restarted the app or made a new link. Ask them for the latest one.');
+    else if (code === 4010) showDenied('Sharing ended', 'The host stopped sharing. Open the invite again when sharing resumes.');
     else showDenied('Disconnected', 'Reload the page to try again.');
     teardownMedia();
   });
@@ -160,16 +183,12 @@ function wire() {
     if (m.perm === 'playback' && S.serverState) { S.state = S.serverState; player.setState(S.state); scheduleUi(); }
   });
   conn.on('force-media-off', async () => { await stopLocal('video'); await stopLocal('audio'); toast('The host turned off camera and mic for you'); });
-  conn.on('ice', m => {
-    mesh.setIceServers(m.iceServers, m.relayOnly);
-    // reconnect the cameras with the new settings; the host starts it so both sides don't collide
-    if (isHost) for (const id of S.peers.keys()) mesh.call(id).catch(() => {});
-  });
   conn.on('peer-join', m => { S.peers.set(m.peer.id, m.peer); animateHandoff(m.peer.name); renderCams(); });
   conn.on('peer-leave', m => { S.peers.delete(m.id); mesh.closePeer(m.id); renderCams(); });
   conn.on('peer-media', m => { const p = S.peers.get(m.id); if (p) p.media = m.media; renderCams(); });
   conn.on('peer-rename', m => { const p = S.peers.get(m.id); if (p) p.name = m.name; if (m.id === clientId && S.me) S.me.name = m.name; renderCams(); });
-  conn.on('rtc', m => mesh.onSignal(m.from, m.data));
+  for (const type of ['camera-start', 'camera-stop', 'camera-restart', 'camera-error']) conn.on(type, m => mesh.onMessage(m));
+  conn.on('camera-packet', packet => mesh.onPacket(packet));
   conn.on('library-changed', () => loadLibrarySoon());
   conn.on('library', m => { if (isHost || !m.library) return; S.library = m.library; renderLibrary(); });
   conn.on('yt-results', m => onYtResults(m));
@@ -198,7 +217,6 @@ function onWelcome(m) {
   S.playbackHistory = m.playbackHistory || [];
   if (isHost) remote?.post({ type: 'playback-history' });
   renderAnimeHistory();
-  mesh.setIceServers(m.iceServers, m.relayOnly);
   screen('room');
   $('#chatList').innerHTML = '';
   S.chatLog = [];
@@ -206,8 +224,10 @@ function onWelcome(m) {
   for (const c of m.chat || []) addChat(c, false);
   S.peers = new Map((m.peers || []).map(p => [p.id, p]));
   mesh.closeAll();
-  for (const p of m.peers || []) mesh.call(p.id).catch(e => console.warn('call failed', e));
+  if (m.cameraTransport === 'websocket-webm-v1') mesh.connect();
+  else toast('The host needs the updated app before cameras can connect.', { kind: 'error', timeout: 8000 });
   S.state = m.state;
+  resetServiceSync();
   loadMovie(m.movie);
   player.setState(m.state);
   if (S.cam || S.mic) conn.send({ type: 'media', cam: S.cam, mic: S.mic });
@@ -224,8 +244,10 @@ function onWelcome(m) {
 }
 
 function teardownMedia() {
+  cancelLocalMediaRequests();
   try { mesh && mesh.closeAll(); } catch {}
-  for (const k of ['audio', 'video']) if (mesh && mesh.local[k]) { mesh.local[k].stop(); mesh.local[k] = null; }
+  stopLocal('audio');
+  stopLocal('video');
   filePlayback.close();
   try { video.pause(); } catch {}
 }
@@ -245,8 +267,7 @@ function loadMovie(movie) {
   app.classList.toggle('at-home', !movie);
   stage.dataset.kind = kindOf(movie);
   if (!same && movie?.kind === 'youtube') {
-    if (matchMedia('(min-width: 1100px)').matches) openYouTube();
-    else closeYouTube();
+    closeYouTube(); // the search panel opens only when asked for
   }
   if (movie?.kind !== 'youtube') stage.classList.remove('youtube-browse-watch');
   renderAnimeOverlay();

@@ -27,9 +27,15 @@ with admitted viewers by design. Camera/microphone sharing starts through the
 device's permission flow and the controls you activate. Participants can see and
 hear streams you share.
 
-The host necessarily receives network addresses. Depending on relay settings,
-peer-to-peer camera connections can expose participants' network addresses to one
-another. Cloudflare TURN, Tailscale, tunnels and streaming providers receive the
+Pasted chat images are resized and encoded in the browser, then sent only through
+the room connection. Their bytes remain in the bounded in-memory chat history;
+they are not uploaded to an image host or saved by Watch Party. Animated clipboard
+images are sent as a still image; the GIF picker retains animated GIF sharing.
+
+The host necessarily receives network addresses. Cameras and microphones travel
+through the same authenticated room connection as chat. Their compressed media
+passes through host memory and is not saved. No direct camera connection is made
+between participants. Tailscale, tunnels and streaming providers receive the
 network requests needed for the features you enable.
 
 ## Cookies and device storage

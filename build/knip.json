@@ -8,6 +8,8 @@
     "extension/sidebar.js",
     "extension/theater.js",
     "extension/service.js",
+    "extension/service-navigation.js",
+    "extension/overlay-focus.js",
     "extension/netflix-main.js",
     "extension/catalog-launch.js",
     "extension/custom-clean.js",

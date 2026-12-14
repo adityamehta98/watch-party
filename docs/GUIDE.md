@@ -32,7 +32,7 @@ Watch Party is a tiny self-hosted server for the host's Windows PC. Guests open 
 |:---:|:---:|:---:|
 | 🎞️ **Full source quality** <br/><sub>no re-encoding, no capture</sub> | ⏱️ **~50 ms sync** <br/><sub>everyone on the same frame</sub> | 🔐 **No cloud, no accounts** <br/><sub>peer-to-peer over your WAN</sub> |
 | 🎬 **Any movie file** <br/><sub>MKV, MP4, HDR, Dolby Vision</sub> | 📺 **Any streaming service** <br/><sub>Netflix, Prime, Hulu, Disney+, …</sub> | 🍥 **Anime, no extension** <br/><sub>native HLS on iPhone / iPad</sub> |
-| 💬 **Chat + reactions** <br/><sub>timed to the exact movie frame</sub> | 📷 **Webcams + mic** <br/><sub>IP-hiding TURN relay built in</sub> | ⚡ **Instant start** <br/><sub>watch while the file is still preparing</sub> |
+| 💬 **Chat + reactions** <br/><sub>timed to the exact movie frame</sub> | 📷 **Webcams + mic** <br/><sub>shared through the room connection</sub> | ⚡ **Instant start** <br/><sub>watch while the file is still preparing</sub> |
 
 ---
 
@@ -79,7 +79,7 @@ Watch Party is a tiny self-hosted server for the host's Windows PC. Guests open 
 - **Movies & TV, no extension.** Search TMDB plus a free Public Domain/Creative Commons catalog, choose a movie or TV episode, and switch between available languages. Playback stays in Watch Party's own synchronized player; HLS uses its adaptive renditions and direct files use the highest available resolution.
 - **Anime, no extension.** Search by title and play an episode right in the page on any device, iPad and iPhone included. Watch Party resolves a real HLS stream and proxies it through the host, so it is synced exactly like a movie, carries subtitles and intro/outro skips, and shows no ads. Playback uses Watch Party's own controls. If a source cannot be resolved, an error lets you retry without switching to the provider's player.
 - **Anime watch history.** Admitted viewers share Continue watching cover cards with a gold progress bar. Hover or keyboard focus reveals Play, episode details, and an X to hide the card without deleting history. Hidden cards stay hidden until you select an episode again. Saved timestamps and watched indicators appear in the search result's episode dropdown. Resume resolves a fresh stream and starts at the saved position, even after restarting Watch Party. Episodes become watched at 90%. Progress uses the host player's actual position, saves to `watch-history.json` beside the app about every five seconds (and on pause, leaving the page, or shutdown), and is shared across sub/dub versions. History is stored on the host PC and shared with admitted room members. The host reports progress while connected; an eligible guest takes over when no host viewer is connected. Only the host can hide cards or manually change watched markers. Keep this file when moving or updating the app; it is separate from disposable media caches. Tracking starts with this version; earlier viewing cannot be recovered.
-- **Webcams and mic.** A built-in TURN relay runs on the host PC. Relay mode hides peer addresses; direct peer-to-peer mode exposes them to participants. Camera tiles can be moved and resized over the movie.
+- **Webcams and mic.** Live WebM media travels through the authenticated room WebSocket, including public Tailscale links. Media is forwarded in memory and is not saved. Camera tiles can be moved and resized over the movie.
 - **Works with awkward networks.** Automatic UPnP port opening, Tailscale (private sharing, real HTTPS certificates, or a public Funnel link), or a Cloudflare tunnel as a last resort.
 - **Phones and tablets supported** for anime, local movies and YouTube. Streaming-service extension sync requires a Chromium browser on a computer; Safari/mobile users can follow the live clock manually.
 
@@ -209,7 +209,7 @@ flowchart LR
     ffmpeg[("ffmpeg / ffprobe")]
     cache[("cache/<br/>growing HLS, finished MP4,<br/>subtitles")]
     media["/media/<br/>byte ranges + signed HLS"]
-    turn["turn.js<br/>STUN/TURN relay (UDP)"]
+    cameras["camera-relay.js<br/>authenticated media forwarding"]
     reach["upnp.js / tailscale.js / tunnel.js"]
   end
   viewer["Each viewer's browser<br/>app.js + ui/*.js, player.js, file-playback.js"]
@@ -218,7 +218,7 @@ flowchart LR
   viewer -->|"wss: play/pause/seek, chat, status"| guard --> server <--> room
   room <--> lib --> ffmpeg --> cache
   viewer -->|"https: MP4 ranges or HLS segments"| media --> cache
-  viewer <-.->|"webcams and mic"| turn
+  viewer <-->|"wss: webcams and mic"| cameras <--> room
   ext <-->|"drives the service's own player"| viewer
   reach -.->|"makes port 8765 reachable"| server
 ```
@@ -227,7 +227,7 @@ The host's PC is the only server. Every viewer downloads the movie directly from
 
 ### 1. One port, one secret
 
-Everything (web page, WebSocket, movie bytes, webcam relay) runs on **one port, 8765**: TCP for HTTPS/WebSocket and UDP for the TURN relay. Every guest URL contains a random 24-character room key (`/join/<key>`), kept in `config.json` so the invite link stays the same between starts. Requests without a valid key get a plain `404`, so the server doesn't reveal itself. The host page (`/host/<adminKey>`) only answers requests from `localhost`.
+Everything (web page, WebSocket, movie bytes, camera relay) runs on **one TCP port, 8765** for HTTPS/WebSocket. Every guest URL contains a random 24-character room key (`/join/<key>`), kept in `config.json` so the invite link stays the same between starts. Requests without a valid key get a plain `404`, so the server doesn't reveal itself. The host page (`/host/<adminKey>`) only answers requests from `localhost`.
 
 ### 2. Streaming the movie
 
@@ -257,6 +257,8 @@ Browsers can't play every container or codec. `server/library.js` runs `ffprobe`
 - optionally **compresses for streaming** (about 20 to 25 Mbps), using a hardware encoder when one works (and falls back to the CPU encoder if the graphics card can't handle the file).
 - with **Instant start** (on by default), builds the HLS stream first so the movie is watchable within seconds.
 
+**Original quality** preserves supported HEVC video without re-encoding. HEVC still requires a decoder in each viewer's browser. If a device cannot play it, **Options → H.264 compatibility copy** explicitly creates a slower H.264 conversion at the original resolution. The app does not force every HEVC file through conversion.
+
 **Instant start, step by step.** The old pipeline wrote a complete MP4 and then read that multi-gigabyte file a second time to cut HLS, so nobody could watch until both passes finished. Now the expensive pass writes the stream directly from the source, and the browser MP4 is a cheap stream copy at the end:
 
 ```mermaid
@@ -270,7 +272,7 @@ sequenceDiagram
   Host->>Lib: Prepare (instant start)
   Lib->>FF: pass 1: source to fMP4 HLS in id.hls.part/<br/>(EVENT playlist, temp_file)
   loop every 100 ms
-    Lib->>Lib: init.mp4 + 2 finished segments listed?
+    Lib->>Lib: init.mp4 + sufficient finished video for a stable start?
   end
   Lib-->>Host: "Ready to watch, still preparing in background"
   Host->>Room: Show in room
@@ -285,6 +287,7 @@ sequenceDiagram
 Details that make this safe:
 
 - **No half-written segments.** The playlist is an HLS `EVENT` playlist written with `temp_file`, so a segment only appears in it once ffmpeg has finished writing it. While the job runs, only the job's own `*.hls.part` folder is served; a failed or cancelled job is never treated as a prepared copy.
+- **A real playback lead.** A growing stream needs at least 24 seconds of completed video before it is offered as ready. If conversion is slower than real time, the required lead grows so playback does not immediately catch the encoder. A completed short movie is available immediately. Seeking past the prepared portion still requires waiting for those segments.
 - **Apple-friendly HEVC.** Stream-copied HEVC is tagged `hvc1` and gets its parameter sets rebuilt (`hevc_mp4toannexb,extract_extradata`), without which iOS can wait forever on the first frame. Dolby Vision RPUs are stripped with `dovi_rpu` when the bundled ffmpeg has it; otherwise the video is re-encoded.
 - **Audio stays on the video clock.** Audio the browser can't play is re-encoded to AAC (Windows' `aac_mf` encoder when it works, ffmpeg's `aac` otherwise) through `aresample=async=1`, which fills or trims tiny gaps so long movies don't drift.
 - **The MP4 copy reads the fragments as one file.** Pass 2 opens `init.mp4` and the segments in order through ffmpeg's `concatf:` protocol. Reading them through ffmpeg's HLS demuxer instead started the finished MP4's audio about 10 seconds late.
@@ -338,7 +341,11 @@ sequenceDiagram
 
 ### 5. Webcams and mic
 
-`public/js/rtc.js` builds a small WebRTC mesh (fine for a handful of people). By default, media goes through **Watch Party's own STUN/TURN server** (`server/turn.js`, RFC 5389/5766, UDP only) on the host PC with credentials that change every run. Relay mode avoids direct peer connections. `webcamMode` can switch to direct peer-to-peer, exposing participant network addresses, when needed (for example over a TCP-only public link).
+`public/js/camera-relay.js` records VP8/Opus WebM and sends bounded binary chunks through the authenticated room WebSocket. `server/camera-relay.js` forwards those ordered bytes only to admitted participants. Receivers decode with Media Source Extensions; video and microphone output are separate, so an audio permission prompt cannot block camera video. There is one transport, with no direct peer connection, STUN/TURN setup, or alternate transport. Current Chrome or Edge is required for this recording/playback pipeline.
+
+Late admission starts a new WebM stream so the new decoder receives its initialization segment. [MediaRecorder chunks form one ordered recording](https://www.w3.org/TR/mediastream-recording/); arbitrary chunks cannot be discarded. Queue limits therefore stop a broken stream explicitly instead of corrupting it. Received media is held only in bounded memory. The extension uses a local, same-browser presentation bridge to display the decoded camera tracks above Netflix; it does not connect to the partner's browser.
+
+Run `npm run test:cameras` for the isolated multi-process Chrome test. It forbids direct WebRTC between viewers and exercises both camera directions, microphone audio, late admission, camera toggles, reconnects and extension presentation. It does not launch or rebuild the installed app.
 
 ### 6. Reaching the host from the internet
 
@@ -347,9 +354,9 @@ In order of preference:
 | Method | File | When |
 |---|---|---|
 | **UPnP** | `server/upnp.js` | Router supports it. Start server opens the port; Stop server or closing the app closes it. |
-| **Manual port forward** | – | Port 8765 TCP + UDP to the host PC |
+| **Manual port forward** | – | Port 8765 TCP to the host PC |
 | **Tailscale** | `server/tailscale.js` | Apartments or CGNAT. Private sharing, a trusted `*.ts.net` HTTPS cert, or a public **Funnel** link |
-| **Cloudflare quick tunnel** | `server/tunnel.js` | Last resort, if `cloudflared` is in `bin/`. No webcams. |
+| **Cloudflare quick tunnel** | `server/tunnel.js` | If `cloudflared` is in `bin/`. Cameras use the same WebSocket connection. |
 
 Without Tailscale certificates, `server/cert.js` creates a **self-signed certificate** using only Node's built-in crypto. Browsers allow camera and mic only on HTTPS pages, so guests click past a one-time "not private" warning.
 
@@ -376,7 +383,7 @@ flowchart TD
 - `sidebar.*` and `theater.*` show the party (chat, cameras, controls) in Chrome's side panel or in a combined "watch here" window.
 - On the web page, `public/js/media.js` wraps the remote player (and the YouTube IFrame player) in an adapter that behaves like a `<video>` element, so the same sync engine drives all of them.
 
-**YouTube** needs no extension: `server/youtube.js` searches youtube.com without an API key, and the video plays in the embedded YouTube player for everyone, phones included.
+**YouTube** normally needs no extension: `server/youtube.js` searches youtube.com without an API key, and embeddable videos play in the YouTube player for everyone, phones included. If a video blocks embedding, choose **Play in Watch Party**. Watch Party Sync 1.17.22 or later loads the YouTube watch page inside the Watch Party window on Chromium desktop browsers, alongside the party controls.
 
 ---
 
@@ -402,10 +409,10 @@ flowchart TD
 - **Host-only admin.** The host page, library and settings answer only on `localhost`, even with the admin key.
 - **Encrypted.** Guests always use HTTPS. Plain HTTP from the internet is only redirected to HTTPS.
 - **Read-only for guests.** Guests can stream only the movie currently shown. They can't browse files and can't upload anything.
-- **IP privacy.** Relay mode keeps camera traffic on a relay. Direct peer-to-peer camera mode can expose participant network addresses. The relay forwards only between party members and never to arbitrary internet hosts.
+- **Camera and microphone privacy.** The host relays this media between admitted party members through the room's secure WebSocket. Guests use the host's connection to receive it.
 - **Clean shutdown.** When the app stops it removes the UPnP mapping and turns off any public link.
 
-**Honest limits:** no software is unbreakable. These measures reduce the exposure to one small app that answers only people holding a key that changes every run. The self-signed certificate means guests see a one-time browser warning (the connection is still encrypted). Use Tailscale HTTPS to avoid it.
+Guests need a valid invite key, which Watch Party keeps across restarts. Changing the invite replaces that key. The self-signed certificate means guests see a browser warning when connecting. Use Tailscale HTTPS to avoid the warning.
 
 > **Don't commit `config.json` or `cache/`.** They contain your admin key, TLS private keys and local paths. Both are listed in `.gitignore`.
 
@@ -420,7 +427,7 @@ The router opened the port automatically. You're done.
 Open your router's admin page (often `192.168.0.1` or `192.168.1.1`, or your ISP's app), then do one of these:
 
 - **Option A (easiest):** turn on **UPnP**, then click **Try router again** in the Room tab.
-- **Option B:** add a **port forward**: port **8765**, protocol **TCP and UDP**, to this PC's local IP (shown in the Room tab). Then enter your public IP under **Public address** (or click **Look up**).
+- **Option B:** forward **TCP port 8765** to this PC's local IP (shown in the Room tab). Then enter your public IP under **Public address** (or click **Look up**).
 - **Don't use DMZ.** It exposes your whole PC.
 
 ### Apartments and student housing (no router access)
@@ -435,7 +442,7 @@ Use **[Tailscale](https://tailscale.com/)** (free):
 - Watch Party connects Tailscale on this PC when it starts (opening the Tailscale app if needed) and disconnects it when it stops, so the public link is ready from the start.
 
 ### Provider shares IP addresses (CGNAT: T-Mobile Home Internet, Starlink, …)
-Direct connections can't work. Use Tailscale as above, or as a last resort put `cloudflared.exe` in `bin/` and set `"tunnel": "cloudflare"` in `config.json` (no webcams).
+Direct connections can't work. Use Tailscale as above, or put `cloudflared.exe` in `bin/` and set `"tunnel": "cloudflare"` in `config.json`. Cameras use the same WebSocket connection.
 
 ---
 
@@ -443,7 +450,7 @@ Direct connections can't work. Use Tailscale as above, or as a last resort put `
 
 In **Library → Watch together on a streaming service**, click a service.
 
-- **YouTube** plays inside the Watch Party page for everyone, phones included. No sign-in or extension needed.
+- **YouTube** plays inside the Watch Party page for everyone, phones included. Most videos need no sign-in or extension. For videos that block the embedded player, **Play in Watch Party** uses the Watch Party Sync extension on desktop to keep playback inside the app window.
 - **Netflix, Prime Video, Hulu, Peacock, Crunchyroll, Paramount+, Max, Disney+, Apple TV+** need the free **Watch Party Sync** extension, installed once by everyone watching:
   1. Host: click **Install extension files**. Guests: click **Download Windows installer** and run it. Approve the installer; it uses the fixed per-user folder `%LOCALAPPDATA%\WatchParty\SyncExtension`. No folder is chosen in the installer. A manual ZIP download remains available.
   2. Open `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`) and turn on **Developer mode**.
@@ -584,7 +591,7 @@ Created automatically on first run, under `app/` in a source checkout (beside th
 
 | Key | Default | Description |
 |---|---|---|
-| `port` | `8765` | The single port: TCP for web/WebSocket/media, UDP for the webcam relay |
+| `port` | `8765` | TCP port for pages, media, and the room WebSocket |
 | `bind` | `"0.0.0.0"` | Interface to listen on |
 | `folders` | `[]` | Movie folders to scan |
 | `cacheDir` | `"cache"` | Where prepared copies, certs and logs go. Point it at a big drive if needed. |
@@ -593,19 +600,17 @@ Created automatically on first run, under `app/` in a source checkout (beside th
 | `freeMedia` | `true` | Search explicitly licensed Public Domain/Creative Commons video from curated Internet Archive collections |
 | `movieTvSources` | `[]` | Authorized HLS/direct movie and TV episode sources; see [Movies & TV](#movies--tv-no-extension) |
 | `linkMode` | `"secure"` | `"secure"` = HTTPS (webcams work). `"plain"` = HTTP (no warning, no webcams). |
-| `upnp` | `true` | Ask the router to open the port automatically |
+| `upnp` | `false` | Opt in to automatic router port forwarding in Settings |
+| `upnpInterface` | `""` | Optional IPv4 address of the adapter to use for router discovery |
 | `publicHost` | `""` | Your public IP or hostname if you forward the port yourself |
 | `publicUrl` | `""` | Full override of the invite base URL (for example your own domain) |
 | `publicLink` | `false` | Tailscale Funnel public link (TCP only) |
 | `tunnel` | `"none"` | `"cloudflare"` to use `bin/cloudflared` (last resort) |
 | `uploadMbps` | `0` | Your home upload speed, used for bitrate warnings |
 | `maxChunkMB` | `32` | Max size of one media response chunk |
-| `webcamMode` | `"auto"` | `"relay"` (via host only), `"direct"` (peer-to-peer), `"auto"` (direct when the public link is on, relay otherwise) |
-| `extraIceServers` | `[]` | Extra STUN/TURN servers for WebRTC |
-| `cloudflareTurn` | `null` | Optional `{ "keyId", "token" }` for Cloudflare Realtime TURN |
 | `room.autoWait` | `true` | Pause the room while someone buffers |
 | `room.requireApproval` | `false` | Ask the host before letting each guest in |
-| `room.maxGuests` | `4` | Maximum number of guests |
+| `room.maxGuests` | `8` | Maximum number of guests |
 | `room.defaults` | all `true` | Default permissions for new guests: `playback`, `chat`, `react`, `camera` |
 | `adminKey` | *(generated)* | Secret for the host page URL. **Keep private.** |
 | `roomKey` | *(generated)* | The secret in the invite link (`/join/<roomKey>`). Stays the same between starts, so your invite link doesn't change; **Room → Make a new invite link** replaces it. |
@@ -650,7 +655,7 @@ The web page's own code is split by feature, each file under 1,000 lines:
 
 Modules import what they use from each other; only `core.js` is imported by all. Tests that cut the page code by text markers read it through `test/app-source.js`, which joins these files back into one script. On the server, `room.js` keeps the room and its timeline, `room-messages.js` holds what the room does with each message a browser sends, and `upstream.js` has the one relay that both media proxies (anime and Movies & TV) hand their streams through. No source file is over 1,000 lines; the long regression suite is split into `test/regression.test.js` and `test/media-pipeline.test.js`.
 
-Runtime dependencies are just [`ws`](https://github.com/websockets/ws) (WebSocket), [`qrcode`](https://github.com/soldair/node-qrcode) (QR code for invite links) and [`hls.js`](https://github.com/video-dev/hls.js) (HLS playback in browsers without a usable native player). Everything else (TLS certificates, UPnP, TURN, range serving) is written with Node's standard library.
+Runtime dependencies are just [`ws`](https://github.com/websockets/ws) (WebSocket), [`qrcode`](https://github.com/soldair/node-qrcode) (QR code for invite links) and [`hls.js`](https://github.com/video-dev/hls.js) (HLS playback in browsers without a usable native player). Everything else (TLS certificates, UPnP, media forwarding, range serving) is written with Node's standard library.
 
 ---
 
@@ -675,7 +680,7 @@ Runtime dependencies are just [`ws`](https://github.com/websockets/ws) (WebSocke
 ## Limitations
 
 - The host's **upload speed** caps quality × number of guests.
-- The webcam mesh is designed for **a handful of people** (default `maxGuests: 4`).
+- The room allows **eight guests by default**. Each additional viewer uses some of the host's upload bandwidth when cameras or microphones are active.
 - Blu-ray **PGS image subtitles** aren't supported in browsers.
 - **Firefox** may not play HEVC/4K files.
 - Streaming-service sync depends on each site's player and **can break when a site changes**. Safari/mobile browsers use manual sync for external streaming services; native web playback remains available.

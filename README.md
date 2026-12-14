@@ -8,7 +8,7 @@ Double-click **refresh.bat**, or open **WatchParty.exe** directly. Run **build.b
 
 Existing settings, watch history, caches and tools are migrated from the old root layout on the first build. They are preserved across later builds. To update a portable download, keep its complete folder together and use its refresh.bat.
 
-Watch Party opens as a private player and stays running until you close its window. In **People**, choose **Start server** to enable guest sharing and network setup, or **Stop server** to disconnect guests and keep watching privately. Sharing has no inactivity timeout. Closing all host windows shuts down sharing and the app, clears chat and generated playback caches, and preserves watch history.
+Watch Party opens as a private player and stays running until you close its window. In **People**, choose **Start server** to enable guest sharing and network setup, or **Stop server** to disconnect guests and keep watching privately. Sharing has no inactivity timeout. Closing all host windows shuts down sharing and the local process after a 15-second grace period for reloads, clears chat and generated playback caches, and preserves watch history. If a browser crashes or its close message is lost, the app exits once host connections and window heartbeats disappear (normally within 75 seconds). Shutdown forces process exit after five seconds if network cleanup stalls.
 
 ## Live tools (optional, off by default)
 
