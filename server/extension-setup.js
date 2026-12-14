@@ -38,6 +38,16 @@ function createExtensionSetup({ root, platform = process.platform, env = process
       child.once('spawn', () => { child.unref(); resolve(); });
     });
   }
+  async function openChrome(url) {
+    const host = new URL(url);
+    if (host.protocol !== 'http:' || host.hostname !== '127.0.0.1' || host.username || host.password ||
+        !/^\/host\/[A-Za-z0-9]+$/.test(host.pathname) || host.search || host.hash) {
+      throw new Error('Chrome fallback requires the local Watch Party host page.');
+    }
+    const executable = browserPath('chrome');
+    if (!executable) throw new Error('Google Chrome could not be found. Install Chrome to open Watch Party.');
+    await start(executable, [host.href]);
+  }
   async function open({ folder = false } = {}) {
     if (platform !== 'win32') throw new Error('Open the browser extensions page manually on this operating system.');
     if (!info()) throw new Error('The bundled extension is missing. Reinstall Watch Party to restore it.');
@@ -53,7 +63,7 @@ function createExtensionSetup({ root, platform = process.platform, env = process
     await start(installer, ['--extension-helper']);
     return { ok: true };
   }
-  return { info, open, install };
+  return { info, open, install, openChrome };
 }
 
 module.exports = { createExtensionSetup };

@@ -41,12 +41,18 @@ function extensionHello() {
   return { type: 'hello', version: chrome.runtime.getManifest?.().version, verified: true,
     updates: true, settings: true, extensionId: chrome.runtime.id };
 }
-async function reportServiceAccess(party) {
-  if (!party.watch || !chrome.permissions?.contains) return;
-  let origin; try { origin = new URL(party.watch.url).origin; } catch { return; }
-  if (!/^https?:\/\//.test(origin)) return;
+async function serviceAccess(url) {
+  if (!chrome.permissions?.contains) return null;
+  let origin; try { origin = new URL(url).origin; } catch { return null; }
+  if (!/^https?:\/\//.test(origin)) return null;
   const allowed = await chrome.permissions.contains({ origins: [origin + '/*'] });
-  post(party.port, { type: 'service-access', service: party.watch.service, origin, allowed });
+  return { origin, allowed };
+}
+async function reportServiceAccess(party) {
+  const watch = party.watch;
+  if (!watch) return;
+  const access = await serviceAccess(watch.url);
+  if (access && party.watch === watch) post(party.port, { type: 'service-access', service: watch.service, ...access });
 }
 async function updateFromParty(party, m) {
   const tabs = [party.tabId, ...[...parties].flatMap(p => [p.tabId, p.link?.tabId, p.pendingTab])];
@@ -124,7 +130,39 @@ async function openPanel(windowId, tabId) {
 chrome.runtime.onConnect.addListener(port => {
   if (port.name === 'party') onPartyPort(port);
   else if (port.name === 'dock') onDockPort(port);
+  else if (port.name === 'theater') {
+    if (!theaterSender(port.sender)) { port.disconnect(); return; }
+    port.onMessage.addListener(message => {
+      if (message?.wp === 'theater-hello' && partyPageUrl(message.party)) registerTheater(port.sender, message).catch(() => {});
+    });
+  }
 });
+
+async function registerTheater(sender, message) {
+  const tab = sender.tab.id;
+  theaterTabs.add(tab);
+  theaterParty.set(tab, originOf(message.party));
+  // A cached party iframe can reconnect before the theater hello.
+  for (const party of parties) if (party.tabId === tab && originOf(party.port.sender?.url) === theaterParty.get(tab)) {
+    party.inTheater = true;
+    if (party.pendingTab == null) party.pendingTab = tab;
+  }
+  if ('custom' in message) {
+    const site = customSite(message.custom, theaterParty.get(tab), message.blockPopups);
+    if (site) customHosts.set(tab, site); else customHosts.delete(tab);
+  }
+  await updateFrameRules();
+  injectTabFrames(tab);
+}
+
+async function prepareTheater(sender, message) {
+  if (message.serviceUrl && allowedUrl(message.serviceUrl)) {
+    const access = await serviceAccess(message.serviceUrl).catch(() => null);
+    if (access?.allowed === false) return { ok: false, siteAccess: access.origin };
+  }
+  await registerTheater(sender, message);
+  return { ok: true };
+}
 
 function onPartyPort(port) {
   if (port.sender?.id !== chrome.runtime.id || !partyPageUrl(port.sender.url)) { port.disconnect(); return; }
@@ -230,7 +268,8 @@ function onPartyPort(port) {
         party.allowTabUntil = Date.now() + 4000;
         break;
       case 'ui':
-        party.ui = m.ui;
+        if (!m.ui || typeof m.ui !== 'object') break;
+        party.ui = { chat: party.ui?.chat || [], ...m.ui };
         for (const d of docksOf(party)) post(d.port, { type: 'ui', ui: m.ui });
         break;
       case 'ui-time':
@@ -310,22 +349,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     return true;
   }
   if (m.wp === 'theater-hello' && theaterSender(sender) && partyPageUrl(m.party)) {
-    // the "watch here" window opened in this tab, or reminds us it's there (it does every few seconds,
-    // since this background part is put to sleep by the browser now and then and forgets)
-    const tab = sender.tab.id;
-    theaterTabs.add(tab);
-    // A cached party iframe can reconnect before the theater's hello after a worker restart.
-    // Refresh ownership here as well, so title launch never waits for a video to link first.
-    for (const party of parties) if (party.tabId === tab) {
-      party.inTheater = true;
-      if (party.pendingTab == null) party.pendingTab = tab;
-    }
-    if (m.party) theaterParty.set(tab, originOf(m.party));
-    if ('custom' in m) {
-      const site = customSite(m.custom, theaterParty.get(tab), m.blockPopups);
-      if (site) customHosts.set(tab, site); else customHosts.delete(tab);
-    }
-    updateFrameRules().then(() => { injectTabFrames(tab); reply({ ok: true }); }, e => reply({ ok: false, error: String(e.message || e) }));
+    prepareTheater(sender, m).then(reply, e => reply({ ok: false, error: String(e.message || e) }));
     return true;
   }
   if (m.wp === 'theater-open' && sender.tab && partyPageUrl(sender.url)) {
@@ -359,13 +383,18 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     return;
   }
   const tabId = sender.tab.id, frameId = sender.frameId || 0;
-  if (m.wp === 'catalog-launch' || m.wp === 'catalog-launch-unmatched') {
+  if (['catalog-launch', 'catalog-launch-unmatched', 'catalog-launch-progress'].includes(m.wp)) {
     const service = (() => { try { return wpServiceOf(new URL(sender.url).hostname); } catch { return null; } })();
     const party = [...parties].find(p => p.watch?.service === service && (p.watch.launchTitle || p.watch.playbackRef?.title) &&
       ((p.tabId === tabId && theaterTabs.has(tabId)) || p.pendingTab === tabId || p.link?.tabId === tabId));
     if (m.wp === 'catalog-launch-unmatched') {
       if (party && m.id === party.watch.launchId) post(party.port, { type: 'catalog-launch-result', id: m.id,
         error: String(m.error || '').slice(0, 300) || `Could not uniquely open "${party.watch.launchTitle}". Choose the title and Play or Resume inside the service to continue.` });
+      reply({ ok: true });
+    } else if (m.wp === 'catalog-launch-progress') {
+      if (party?.watch.launchTitle && m.id === party.watch.launchId && ['search', 'signin', 'loading', 'manual', 'done'].includes(m.stage)) {
+        post(party.port, { type: 'catalog-launch-result', id: m.id, stage: m.stage });
+      }
       reply({ ok: true });
     } else {
       const owned = [...parties].some(p => p.tabId === tabId || p.pendingTab === tabId || p.link?.tabId === tabId);
@@ -397,7 +426,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       party.link.area = st.area || 0;
       party.link.at = Date.now();
       if (st.root) party.link.rootFrame = frameId;
-      post(party.port, { type: 'status', st: { ...st, url: wpSharedPageUrl(st.url), advanceFrom: wpSharedPageUrl(st.advanceFrom) } });
+      post(party.port, { type: 'status', st: { ...st, url: wpSharedPageUrl(st.url), advanceFrom: wpSharedPageUrl(st.advanceFrom), selectedFrom: wpSharedPageUrl(st.selectedFrom) } });
     } else if (m.wp === 'page') {
       // the tab this party watches in (linked, or the one we opened / the window it lives in)
       const mine = party.link ? party.link.tabId === tabId : (party.pendingTab == null || party.pendingTab === tabId);
@@ -550,22 +579,33 @@ async function installFrameRules() {
 
 // Pop-ups and pop-unders from a custom site in the Watch Party window: closed the moment they open.
 // (Tabs the party itself opens, like a sign-in page, are left alone.)
+const checkingPopups = new Set();
 function closeAdTab(tabId, fromTab, fromFrame, targetUrl) {
   const custom = customHosts.get(fromTab);
-  if (!custom || !custom.blockPopups) return;
+  if (!custom || !custom.blockPopups || checkingPopups.has(tabId)) return;
   const party = [...parties].find(p => p.tabId === fromTab && p.inTheater);
   if (party && (fromFrame === party.frameId || (party.allowTabUntil || 0) > Date.now())) return;
   // Keep a site's own legitimate buttons working. Ordinary same-site links are rewritten into the
   // embedded page by custom-clean.js; if a script still opens one, do not mistake it for an ad.
-  let targetHost = '';
-  try { targetHost = new URL(String(targetUrl || '')).hostname.toLowerCase(); } catch { /* close unknown targets */ }
-  const sameSite = targetHost && custom.host && (targetHost === custom.host || targetHost.endsWith('.' + custom.host) || custom.host.endsWith('.' + targetHost));
-  if (sameSite) return;
+  const sameSite = url => {
+    try {
+      const host = new URL(url).hostname;
+      return host && custom.host && (host === custom.host || host.endsWith('.' + custom.host) || custom.host.endsWith('.' + host));
+    } catch { return false; }
+  };
+  if (sameSite(targetUrl)) return;
   // Close it a moment later, not at once: closing a tab while the page's own window.open() call is
   // still waiting for it leaves that page (often the video player) stuck and unresponsive.
-  setTimeout(() => {
-    chrome.tabs.remove(tabId).catch(() => {});
-    chrome.tabs.update(fromTab, { active: true }).catch(() => {}); // straight back to the Watch Party
+  checkingPopups.add(tabId);
+  setTimeout(async () => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      const address = tab.pendingUrl || tab.url || targetUrl;
+      if (!customHosts.get(fromTab)?.blockPopups || sameSite(address) || /^(?:chrome|brave|edge|chrome-extension):/.test(address || '')) return;
+      await chrome.tabs.remove(tabId);
+      if (tab.active) await chrome.tabs.update(fromTab, { active: true });
+    } catch { /* the viewer already closed it */ }
+    finally { checkingPopups.delete(tabId); }
   }, 400);
 }
 if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) chrome.webNavigation.onCreatedNavigationTarget.addListener(d => closeAdTab(d.tabId, d.sourceTabId, d.sourceFrameId, d.url));

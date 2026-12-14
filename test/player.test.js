@@ -207,6 +207,36 @@ test('play starts while a seek recovers and duplicate state echoes keep recovery
   assert.equal(f.video.seeks.length, 1);
 });
 
+test('an hour-long pause and blocked resume preserve sound instead of silently muting', async () => {
+  const f = await playerFixture();
+  f.video.volume = .65;
+  f.state({ playing: false }); f.finishSeek();
+  f.advance(3600e3, false);
+  f.video.play = () => Promise.reject({ name: 'NotAllowedError' });
+  f.state({ playing: true, seq: 2 }); f.finishSeek();
+  f.player.tryPlay();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.video.muted, false);
+  assert.equal(f.video.volume, .65);
+  assert.equal(f.player.autoMuted, false);
+  assert.equal(f.player.blocked, true);
+  f.video.play = () => { f.video.paused = false; return Promise.resolve(); };
+  f.player.unblock();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.video.muted, false);
+  assert.equal(f.player.blocked, false);
+});
+
+test('an intentional mute remains muted when autoplay is blocked', async () => {
+  const f = await playerFixture();
+  f.video.muted = true;
+  f.video.play = () => Promise.reject({ name: 'NotAllowedError' });
+  f.player.tryPlay();
+  await new Promise(resolve => setImmediate(resolve));
+  f.player.unblock();
+  assert.equal(f.video.muted, true);
+});
+
 test('episode changes ignore the previous timeline and clear stale play promises', async () => {
   const f = await playerFixture();
   let rejectOld;
@@ -474,4 +504,39 @@ test('asynchronous WebKit fullscreen waits for the browser transition', async ()
   await fullscreen.toggle();
   assert.equal(fullscreen.active, true);
   assert.equal(unavailable, 0);
+});
+
+test('native fullscreen arriving after page expansion replaces it and exits in one action', async () => {
+  const { StageFullscreen } = await moduleOf('fullscreen.js');
+  const { doc, stage } = stageFixture();
+  const fullscreen = new StageFullscreen(stage);
+  fullscreen.expandPage();
+  assert.equal(fullscreen.pageMode, true);
+  doc.fullscreenElement = stage;
+  doc.exitFullscreen = () => { doc.fullscreenElement = null; doc.emit('fullscreenchange'); };
+  doc.emit('fullscreenchange');
+  assert.equal(fullscreen.pageMode, false);
+  assert.equal(fullscreen.nativeActive, true);
+  await fullscreen.toggle();
+  assert.equal(fullscreen.active, false);
+});
+
+test('a frozen frame after healthy playback is detected and clears on recovery', async () => {
+  const f = await playerFixture();
+  let frames = 0;
+  f.player.v.videoWidth = 320;
+  f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames });
+  const source = read('player.js');
+  const start = source.indexOf('  checkVideo() {');
+  const body = source.slice(start, source.indexOf('\n  get syncing()', start));
+  const check = vm.runInNewContext('({' + body + '}).checkVideo', { document: { visibilityState: 'visible' } });
+  f.video.paused = false;
+  check.call(f.player);
+  f.time(3); frames = 90; check.call(f.player);
+  f.time(6); check.call(f.player);
+  assert.equal(f.player.videoFailed, false, 'one interval is insufficient');
+  f.time(9); check.call(f.player);
+  assert.equal(f.player.videoFailed, true);
+  f.time(12); frames = 180; check.call(f.player);
+  assert.equal(f.player.videoFailed, false);
 });

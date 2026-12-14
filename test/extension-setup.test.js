@@ -69,6 +69,26 @@ test('setup keeps a copyable folder fallback when Explorer fails', async () => {
   assert.equal(result.folderOpened, false);
 });
 
+test('Chrome-only launch opens the local host page directly and never tries a different browser', async () => {
+  const url = 'http://127.0.0.1:8765/host/localkey';
+  const f = fixture();
+  await f.setup.openChrome(url);
+  assert.equal(f.calls.length, 1);
+  assert.equal(path.basename(f.calls[0].executable), 'chrome.exe');
+  assert.deepEqual(f.calls[0].args, [url]);
+  assert.equal(f.calls[0].options.shell, undefined);
+  for (const other of ['https://127.0.0.1/host/localkey', 'http://127.0.0.1/host/localkey?next=brave', 'http://example.test/host/localkey']) {
+    await assert.rejects(f.setup.openChrome(other), /local Watch Party host page/);
+  }
+  assert.equal(f.calls.length, 1);
+  const failed = fixture({ fail: 'chrome.exe' });
+  await assert.rejects(failed.setup.openChrome(url), /launch failed/);
+  assert.equal(failed.calls.length, 1);
+  const missing = fixture({ platform: 'darwin' });
+  await assert.rejects(missing.setup.openChrome(url), /Chrome could not be found/);
+  assert.equal(missing.calls.length, 0);
+});
+
 function panel({ host = true, version, brave = false, browserFound = true, update, access, theaterFailed = false } = {}) {
   const element = { innerHTML: '' };
   const context = vm.createContext({

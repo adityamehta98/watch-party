@@ -12,17 +12,23 @@
   const sharedPageUrl = () => wpSharedPageUrl(location.href);
   const send = m => { try { chrome.runtime.sendMessage(m).catch(() => {}); } catch { /* extension was reloaded */ } };
   const NEXT_EPISODE_SELECTOR = '[data-uia="control-next"], [data-uia="next-episode-seamless-button"], [data-uia="next-episode-seamless-button-draining"]';
-  let nextEpisodeIntent = null;
+  const NEXT_EPISODE_TEXT = /^\s*(next episode|play next( episode)?|watch next|start next episode)\s*$/i;
+  let episodeSelection = null;
+  const freshSelection = () => episodeSelection && Date.now() - episodeSelection.at < 20000;
 
-  // Remember that Netflix moved because its own Next Episode control was used. The room includes
-  // this in the next title change so guests can press their own native control instead of hard-
-  // loading a /watch URL, which can send an embedded Netflix player back through Profiles/PIN.
+  // Record which watch page the viewer was on when a Netflix control was used.
   if (NETFLIX && TOP) document.addEventListener('click', e => {
-    const el = e.target && e.target.closest && e.target.closest(`${NEXT_EPISODE_SELECTOR}, button, [role="button"]`);
+    if (!e.isTrusted) return;
+    const episode = e.target?.closest?.('a[href*="/watch/"], [data-uia^="episode-row"], [data-uia^="episode-play"], [data-uia*="episode-item"], [data-uia^="episode-selector-item"], [data-uia="play-button"]');
+    const el = episode || e.target?.closest?.(`${NEXT_EPISODE_SELECTOR}, button, [role="button"]`);
     if (!el || el.matches('[disabled], [aria-disabled="true"]')) return;
     const text = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!el.matches(NEXT_EPISODE_SELECTOR) && !/^\s*(next episode|play next( episode)?|watch next|start next episode)\s*$/i.test(text)) return;
-    nextEpisodeIntent = { url: sharedPageUrl(), at: Date.now() };
+    const url = sharedPageUrl();
+    if (freshSelection() && url !== episodeSelection.url &&
+        (el.matches('[data-uia="control-pause"]') || /^pause$/i.test(text))) episodeSelection.play = false;
+    if (episode || el.matches(NEXT_EPISODE_SELECTOR) || NEXT_EPISODE_TEXT.test(text)) {
+      episodeSelection = { url, at: Date.now(), play: true };
+    }
   }, true);
 
   let video = null;          // the element we control
@@ -35,6 +41,9 @@
   });
   let lastContent = { t: 0, rate: 1 }; // where the show was before an ad took over
   let contentVideo = null;              // the element playing the show itself (the longest video)
+  let playbackUrl = '';
+  let netflixFrame = null, metadataGeneration = 0;
+  const onMetadata = () => { metadataGeneration++; };
 
   // ------------------------------------------------ find the main video
   function videos() {
@@ -60,10 +69,12 @@
     if (best !== video) {
       if (video) for (const ev of ['play', 'pause', 'seeking', 'seeked']) video.removeEventListener(ev, onUserEvent);
       if (video) video.removeEventListener('volumechange', onVolumeChange);
+      if (video) video.removeEventListener('loadedmetadata', onMetadata);
       video = best;
       switchedAt = performance.now();
       if (video) for (const ev of ['play', 'pause', 'seeking', 'seeked']) video.addEventListener(ev, onUserEvent);
       if (video) video.addEventListener('volumechange', onVolumeChange);
+      if (video) video.addEventListener('loadedmetadata', onMetadata);
     }
     return video;
   }
@@ -113,6 +124,26 @@
     if (TOP && (signingIn() || (NETFLIX && !/^\/watch\/\d+/.test(location.pathname)))) return null;
     const v = pick();
     if (!v) return null;
+    const url = TOP ? sharedPageUrl() : '';
+    if (NETFLIX && TOP && url !== playbackUrl) {
+      // A SPA route can change before its video. Wait for fresh media so an
+      // ending episode's position, duration and pause do not seed the new one.
+      if (v.seeking || v.readyState < 2 || v.ended) return null;
+      const previous = netflixFrame;
+      if (previous?.element === v && previous.source === v.currentSrc &&
+          previous.generation === metadataGeneration && previous.duration === v.duration &&
+          previous.time - v.currentTime < 0.75) return null;
+      playbackUrl = url; maxDur = 0; contentVideo = null;
+      lastContent = { t: 0, rate: 1 };
+      clearTimeout(pendingPP?.timer);
+      clearTimeout(userSeekOut.timer);
+      userSeekOut.timer = null;
+      pendingPP = null; landing = null; seekBusy = false; seekDoneAt = -Infinity;
+      expect.play = expect.pause = expect.seek = 0;
+      blocked = false;
+    }
+    if (!freshSelection()) episodeSelection = null;
+    if (episodeSelection && url && url !== episodeSelection.url) episodeSelection.to ||= url;
     const ad = isAd(v);
     window.__wpPlaybackAd = ad;
     if (window.__wpCatalogRestoring) return null;
@@ -122,12 +153,14 @@
     if (!ad && v === contentVideo) lastContent = { t: v.currentTime, rate: v.playbackRate };
     const fresh = v !== contentVideo && performance.now() - switchedAt < 3000 && !(d > 0);
     if (fresh) return null; // a new video that hasn't loaded yet: wait until we know what it is
+    if (NETFLIX && TOP && !ad) netflixFrame = { element: v, source: v.currentSrc, generation: metadataGeneration, duration: v.duration, time: v.currentTime };
     // During an ad, report the show's position (not the ad's), so the room simply waits.
     return {
       service: SERVICE, t: ad ? lastContent.t : v.currentTime, paused: ad ? false : v.paused, rate: ad ? lastContent.rate : v.playbackRate, dur: ad ? maxDur : d,
-      buffering: !v.paused && v.readyState < 3, ad, blocked, title: TOP ? title() : '', area: area(v), root: TOP, url: TOP ? sharedPageUrl() : '',
+      buffering: !v.paused && v.readyState < 3, ad, blocked, title: TOP ? title() : '', area: area(v), root: TOP, url,
       vol: v.volume, muted: v.muted, hold: userBusy(), poster: TOP && !ad ? wpPagePoster(document, SERVICE, v) : '',
-      advanceFrom: TOP && nextEpisodeIntent && Date.now() - nextEpisodeIntent.at < 20000 ? nextEpisodeIntent.url : '',
+      selectedFrom: TOP && episodeSelection?.to === url ? episodeSelection.url : '',
+      selectionPlaying: TOP && episodeSelection?.to === url ? episodeSelection.play : undefined,
     };
   }
   setInterval(() => {
@@ -157,7 +190,7 @@
   let lastPage = '', lastPageAt = 0;
   const navigation = WpServiceNavigation.create({
     here: sharedPageUrl, signingIn,
-    ready: url => sharedPageUrl() === url && !!pick() && video.readyState >= 2 && video.duration > 60,
+    ready: url => sharedPageUrl() === url && (!NETFLIX || playbackUrl === url) && !!pick() && video.readyState >= 2 && video.duration > 60,
     navigate: url => { if (NETFLIX) netflix('navigate', url); else location.assign(url); },
     failed: () => send({ wp: 'navigation-error', service: SERVICE, error: 'Netflix did not open the room title. Use its Play control or retry from Watch Party; your profile has been kept open.' }),
   });
@@ -181,11 +214,21 @@
   // Once it really plays again, tell the room where it landed, so everyone lines up with this screen
   // instead of this screen jumping again to catch up (which would load all over again).
   let landing = null, wasPlaying = false;
+  let autoSkipUntil = 0;
+  window.addEventListener('wp-auto-skip', () => { autoSkipUntil = performance.now() + 10000; });
+  window.addEventListener('click', e => {
+    if (!e.isTrusted) return;
+    const button = e.target?.closest?.('[data-uia^="player-skip-"], button, [role="button"]');
+    const label = button && (button.getAttribute('aria-label') || button.textContent || '');
+    if (button?.getAttribute('data-uia')?.startsWith('player-skip-') || /^\s*skip\s+(?:the\s+)?(?:intro|recap|opening|credits|ending|outro|preview|summary)s?\s*$/i.test(label || '')) {
+      autoSkipUntil = performance.now() + 10000;
+    }
+  }, true);
   setInterval(() => {
     const now = performance.now();
     if (video && !settling(now) && !pendingPP && !landing) wasPlaying = !video.paused;
     if (!landing) return;
-    if (!video || now - landing.since > 8000) { landing = null; return; }
+    if (!video || now - landing.since > 8000 || (NETFLIX && TOP && playbackUrl !== sharedPageUrl())) { landing = null; return; }
     if (!video.seeking && !video.paused && video.readyState >= 3) {
       if (now - landing.since > 600 && !isAd(video)) send({ wp: 'user', service: SERVICE, url: TOP ? sharedPageUrl() : '', action: 'seek', t: video.currentTime, land: true });
       landing = null;
@@ -194,17 +237,23 @@
   const settling = now => (seekBusy && now - seekStartAt < 8000) || now - seekDoneAt < 700;
   function onUserEvent(e) {
     if (!video || e.target !== video || window.__wpCatalogRestoring) return;
+    if (NETFLIX && TOP && playbackUrl !== sharedPageUrl()) return;
+    if (e.type === 'play') restorePlaybackVolume();
     const now = performance.now();
     if (e.type === 'seeking') {
       seekBusy = true; seekStartAt = now;
-      seekOurs = now < expect.seek;
-      if (seekOurs || now - switchedAt < 2000 || isAd(video)) return;
-      sendUserSeek();
+      seekOurs = now < expect.seek && now >= autoSkipUntil;
+      if (seekOurs || (now - switchedAt < 2000 && now >= autoSkipUntil) || isAd(video)) return;
+      // Netflix may report 0 while its native Skip Intro seek is loading.
+      // Hold sync immediately, but publish the actual destination at seeked.
+      if (!NETFLIX) sendUserSeek();
       if (wasPlaying) landing = { since: now };
       return;
     }
     if (e.type === 'seeked') {
       seekBusy = false; seekDoneAt = now;
+      if (NETFLIX && !seekOurs && (now - switchedAt >= 2000 || now < autoSkipUntil) && !isAd(video)) sendUserSeek();
+      autoSkipUntil = 0;
       // our own jump: the pause/play the player does as it lands is ours too
       if (seekOurs) { expect.play = Math.max(expect.play, now + 700); expect.pause = Math.max(expect.pause, now + 700); }
       return;
@@ -222,9 +271,10 @@
   // the burst ends (at most every 300 ms), so everyone else loads one spot instead of every one between.
   const userSeekOut = { at: -1e9, timer: null };
   function sendUserSeek() {
+    const url = TOP ? sharedPageUrl() : '';
     const go = () => {
       userSeekOut.timer = null; userSeekOut.at = performance.now();
-      if (video && !isAd(video)) send({ wp: 'user', service: SERVICE, url: TOP ? sharedPageUrl() : '', action: 'seek', t: video.currentTime });
+      if (video && !isAd(video) && (!NETFLIX || !TOP || url === sharedPageUrl())) send({ wp: 'user', service: SERVICE, url, action: 'seek', t: video.currentTime });
     };
     const now = performance.now();
     if (!userSeekOut.timer && now - userSeekOut.at >= 300) go();
@@ -233,6 +283,7 @@
   function flushPlayPause() {
     const p = pendingPP;
     if (!p) return;
+    if (NETFLIX && TOP && playbackUrl !== sharedPageUrl()) { pendingPP = null; return; }
     const now = performance.now();
     // right after a jump, a pause is usually the site loading the new spot: give it a few seconds to play on
     const loadingAfterJump = video && !seekOurs && video.paused && !p.before && now - seekStartAt < 3000;
@@ -250,6 +301,19 @@
   // The party's level is applied to every video the site shows (the show, the next episode, the
   // previews on the home page). Changing it with the site's own slider or keys changes the party's too.
   let wantVol = null, wantMuted = null, volOursUntil = 0, volFor = null, volForAt = 0;
+  let volumeIntentUntil = -Infinity;
+  function volumeIntent(e) {
+    if (!e.isTrusted || e.target?.closest?.('input:not([type="range"]), textarea, [contenteditable="true"]')) return;
+    if (e.type === 'pointermove' && !e.buttons) return;
+    const control = e.target?.closest?.('[data-uia*="volume"], [data-uia*="mute"], [aria-label*="volume" i], [aria-label*="mute" i], [title*="volume" i], [title*="mute" i], input[type="range"]');
+    const shortcut = e.type === 'keydown' && !e.ctrlKey && !e.metaKey && !e.altKey && ['m', 'arrowup', 'arrowdown'].includes(String(e.key).toLowerCase());
+    if (control || shortcut) volumeIntentUntil = performance.now() + 1500;
+  }
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'keydown', 'wheel']) window.addEventListener(type, volumeIntent, true);
+  function restorePlaybackVolume() {
+    if (!video || isAd(video) || (NETFLIX && !/^\/watch\/\d+/.test(location.pathname))) return;
+    setVolume();
+  }
   function setVolume() {
     const v = video;
     if (!v || (wantVol == null && wantMuted == null)) return;
@@ -270,6 +334,9 @@
     if (e.target !== video || now < volOursUntil || isAd(video)) return;
     // a new video sets its own level while it starts: ours wins for its first few seconds
     if (volFor !== video || now - volForAt < 3000) { if (wantVol != null && Math.abs(video.volume - wantVol) > 0.02) applyLevelOnly(); return; }
+    // Suspension and decoder recovery also emit volumechange. Only a deliberate
+    // volume interaction may replace the viewer's sound preference.
+    if (now > volumeIntentUntil) return;
     wantVol = video.volume; wantMuted = video.muted;
     send({ wp: 'user', service: SERVICE, url: TOP ? sharedPageUrl() : '', action: 'volume', vol: video.volume, muted: video.muted });
   }
@@ -283,13 +350,6 @@
 
   // ------------------------------------------------ follow commands
   function netflix(op, t) { window.postMessage({ source: 'wp-cs', op, t }, location.origin); }
-  function nextEpisode() {
-    const exact = [...document.querySelectorAll(NEXT_EPISODE_SELECTOR)];
-    const labelled = [...document.querySelectorAll('button, [role="button"]')].filter(el => /^\s*(next episode|play next( episode)?|watch next|start next episode)\s*$/i.test(el.getAttribute('aria-label') || el.textContent || ''));
-    const el = [...exact, ...labelled].find(x => x.isConnected && !x.matches('[disabled], [aria-disabled="true"]'));
-    if (!el) return false;
-    try { el.click(); return true; } catch { return false; }
-  }
   function apply(c) {
     if (!c || typeof c !== 'object') return;
     if (c.op === 'quality') {
@@ -300,9 +360,22 @@
       return;
     }
     if (window.__wpCatalogRestoring && !['volume', 'mute'].includes(c.op)) return;
-    if (c.op === 'next' && NETFLIX) { nextEpisode(); return; }
+    if (c.op === 'next' && NETFLIX && TOP) {
+      const url = wpSharedPageUrl(c.url);
+      if (url && wpServiceOf(new URL(url).hostname) === SERVICE && /^\/watch\/\d+$/.test(new URL(url).pathname)) {
+        navigation.request(url); navigation.tick();
+      }
+      return;
+    }
     const v = pick();
     if (!v) return;
+    if (NETFLIX && TOP && !['volume', 'mute'].includes(c.op)) {
+      const here = sharedPageUrl();
+      if (playbackUrl !== here || (c.url && wpSharedPageUrl(c.url) !== here)) return;
+      // A click can close Netflix's episode menu before the route changes.
+      // Avoid pulling playback back to the old room timeline during that gap.
+      if (freshSelection() && here === episodeSelection.url && Date.now() - episodeSelection.at < 2500) return;
+    }
     if (isAd(v) && c.op !== 'volume' && c.op !== 'mute') return; // leave ads alone; the room waits
     // only the kind of event we asked for is ours; a pause right after we pressed play is still the viewer's
     const until = performance.now() + 1500;
@@ -312,6 +385,7 @@
     try {
       switch (c.op) {
         case 'play':
+          restorePlaybackVolume();
           if (NETFLIX) netflix('play');
           else { const p = v.play(); if (p) p.then(() => { blocked = false; }).catch(err => { if (err && err.name === 'NotAllowedError') blocked = true; }); }
           break;
@@ -394,6 +468,7 @@
   const TOP = window === window.top || !!(location.ancestorOrigins && location.ancestorOrigins.length === 1 && location.ancestorOrigins[0] === extensionOrigin);
   if (!SERVICE || !TOP || window.__wpBar) return;
   window.__wpBar = true;
+  const NETFLIX = SERVICE === 'netflix';
 
   let port = null, ui = null, bound = false, inWindow = false;
   // each service's own color for the "on" buttons (text color picked so it stays readable)
@@ -403,7 +478,7 @@
     appletv: ['#f2f2f7', '#111'], youtube: ['#ff0033', '#fff'],
   }[SERVICE] || ['#f5b544', '#1a1300'];
   let chatPicker = null, chatDraft = null;
-  let host = null, root = null, chatOpen = false, reactsOpen = false, chatEmojiOpen = false, facesOpen = true;
+  let host = null, root = null, chatOpen = false, reactsOpen = false, chatEmojiOpen = false, facesOpen = false;
   const hue = str => { let h = 0; for (const c of String(str)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
   const initials = name => String(name || '?').trim().split(/\s+/).slice(0, 2).map(x => x[0] || '').join('').toUpperCase() || '?';
   let pc = null, pendingIce = [], streams = new Map();
@@ -421,7 +496,7 @@
   function onMessage(m) {
     if (m.type === 'none') { bound = false; ui = null; closeRtc(); render(); return; }
     if (m.type === 'bound') { bound = true; inWindow = !!m.theater; render(); if (facesOpen) send({ type: 'want-cams' }); return; }
-    if (m.type === 'ui') { ui = m.ui; bound = true; render(); return; }
+    if (m.type === 'ui') { ui = { chat: ui?.chat || [], ...m.ui }; bound = true; render(); return; }
     if (m.type === 'dock-rtc') onRtc(m.data || {});
   }
 
@@ -430,7 +505,7 @@
   // video is showing, so rows of titles on the service's home page still scroll normally.
   (() => {
     let sum = 0, lastWheel = 0, fired = false, total = 0, totalAt = 0, osd = null, osdTimer = null;
-    const bigVideo = () => [...document.querySelectorAll('video')].some(v => { const r = v.getBoundingClientRect(); return r.width * r.height > innerWidth * innerHeight * 0.35; });
+    const bigVideo = () => (!NETFLIX || /^\/watch\/\d+/.test(location.pathname)) && [...document.querySelectorAll('video')].some(v => { const r = v.getBoundingClientRect(); return r.width * r.height > innerWidth * innerHeight * 0.35; });
     const show = text => {
       if (!osd) {
         osd = document.createElement('div');
@@ -447,12 +522,82 @@
       show(`${total >= 0 ? '+' : '\u2212'}${Math.abs(total)} s`);
       act({ op: 'seek-by', by });
     };
+    let brightness = 1, level = 1, levelAt = -Infinity, swipeUntil = 0;
+    const brightnessKey = 'netflixPictureBrightness';
+    let adjustedBrightness = false;
+    const filters = new WeakMap();
+    const applyBrightness = v => {
+      let state = filters.get(v);
+      if (!state || v.style.filter !== state.applied) {
+        state = { original: v.style.filter };
+        filters.set(v, state);
+      }
+      const base = state.original;
+      const filter = brightness === 1 ? base : `${base && base !== 'none' ? base + ' ' : ''}brightness(${brightness})`;
+      if (v.style.filter !== filter) v.style.filter = filter;
+      state.applied = v.style.filter;
+    };
+    const applyToLargeVideos = () => {
+      for (const v of document.querySelectorAll('video')) {
+        const r = v.getBoundingClientRect();
+        if (r.width * r.height > innerWidth * innerHeight * .35) applyBrightness(v);
+      }
+    };
+    const restoreBrightness = () => {
+      if (NETFLIX && bound && brightness < 1 && /^\/watch\/\d+/.test(location.pathname)) applyToLargeVideos();
+    };
+    if (NETFLIX) {
+      globalThis.chrome?.storage?.local.get(brightnessKey).then(saved => {
+        const value = saved[brightnessKey];
+        if (!adjustedBrightness && Number.isFinite(value) && value >= .2 && value <= 1) {
+          brightness = value;
+          restoreBrightness();
+        }
+      }).catch(() => {});
+      window.addEventListener('loadeddata', restoreBrightness, true);
+      window.addEventListener('playing', restoreBrightness, true);
+    }
+    const currentLevel = () => {
+      const v = [...document.querySelectorAll('video')].find(v => v.getBoundingClientRect().width * v.getBoundingClientRect().height > innerWidth * innerHeight * .35);
+      return v ? (v.muted ? 0 : v.volume) : 1;
+    };
+    const adjust = (side, value) => {
+      if (side === 'brightness') {
+        const next = Math.max(.2, Math.min(1, value));
+        adjustedBrightness = true;
+        if (NETFLIX && next !== brightness) {
+          globalThis.chrome?.storage?.local.set({ [brightnessKey]: next }).catch(() => {});
+        }
+        brightness = next;
+        applyToLargeVideos();
+        show(`Picture brightness ${Math.round(brightness * 100)}%`);
+      } else {
+        level = Math.max(0, Math.min(1, value)); levelAt = performance.now();
+        act({ op: 'volume-to', value: level });
+        show(level === 0 ? 'Muted' : `Volume ${Math.round(level * 100)}%`);
+      }
+    };
+    let lastSeekKey = -Infinity;
+    const seekKey = e => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(e.key) || e.ctrlKey || e.metaKey || e.altKey || !bound || !ui || !bigVideo()) return;
+      if ((e.composedPath?.() || [e.target]).some(el => el.isContentEditable || el.matches?.('input, textarea, select'))) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.type !== 'keydown' || e.repeat && performance.now() - lastSeekKey < 200) return;
+      lastSeekKey = performance.now();
+      skip(e.key === 'ArrowLeft' ? -10 : 10);
+    };
+    for (const type of ['keydown', 'keyup']) window.addEventListener(type, seekKey, { capture: true });
     // Finger swipes on a touch screen (touch laptops too). On the player page the browser is told not to
-    // treat sideways finger moves as scrolling or "go back", so they reach us; up/down still scroll.
+    // treat finger moves as scrolling or "go back". Pinch zoom remains available.
     const style = document.createElement('style');
-    style.textContent = 'html.wp-swipe, html.wp-swipe body { overscroll-behavior-x: none !important; } html.wp-swipe body *:not(input):not([role="slider"]):not([data-uia*="timeline" i]):not([class*="timeline" i]):not([class*="scrubber" i]):not([class*="seekbar" i]):not([class*="slider" i]) { touch-action: pan-y pinch-zoom !important; }';
+    style.textContent = 'html.wp-swipe, html.wp-swipe body { overscroll-behavior: none !important; touch-action: pinch-zoom !important; } html.wp-swipe body *:not(input):not([role="slider"]):not([data-uia*="timeline" i]):not([class*="timeline" i]):not([class*="scrubber" i]):not([class*="seekbar" i]):not([class*="slider" i]) { touch-action: pinch-zoom !important; }';
+    // Keep Netflix's own row arrows discoverable, including on touch-capable computers.
+    if (NETFLIX && TOP) style.textContent += '.rowContainer .handle { opacity:1!important;visibility:visible!important;color:#fff!important;background:rgba(0,0,0,.65)!important;z-index:20!important } .rowContainer .handle .indicator-icon { display:block!important;opacity:1!important }';
     (document.head || document.documentElement).appendChild(style);
-    setInterval(() => document.documentElement.classList.toggle('wp-swipe', bound && bigVideo()), 1000);
+    setInterval(() => {
+      document.documentElement.classList.toggle('wp-swipe', bound && bigVideo());
+      restoreBrightness();
+    }, 1000);
     // the site's own timeline and buttons keep working with a finger: nothing on them counts as a swipe
     const SITE_CONTROLS = 'input, textarea, select, button, a, [role="slider"], [role="progressbar"], [role="button"], [data-uia*="timeline" i], [class*="timeline" i], [class*="scrubber" i], [class*="progress" i], [class*="seekbar" i], [class*="seek-bar" i], [class*="slider" i]';
     const noSwipe = t => !!(t && t.closest && t.closest(SITE_CONTROLS));
@@ -464,11 +609,24 @@
       // the bottom of the player is where every service puts its timeline and buttons: leave it to them
       if (y > innerHeight * 0.8 || y < innerHeight * 0.08) return;
       if (!bound || noSwipe(target) || (host && path.includes(host)) || !bigVideo()) return;
-      sw = { id, x, y, at: performance.now(), claimed: false };
+      sw = { id, x, y, at: performance.now(), claimed: false, side: x < innerWidth / 2 ? 'brightness' : 'volume', brightness, volume: currentLevel() };
+    };
+    const move = (x, y) => {
+      if (!sw) return;
+      const dx = x - sw.x, dy = y - sw.y;
+      if (!sw.axis && Math.max(Math.abs(dx), Math.abs(dy)) > 10) {
+        if (Math.abs(dy) > Math.abs(dx) * 1.3) sw.axis = sw.side;
+        else if (Math.abs(dx) > Math.abs(dy) * 1.3) sw.axis = 'seek';
+      }
+      sw.claimed = !!sw.axis;
+      if (sw.axis === 'brightness' || sw.axis === 'volume') adjust(sw.axis, sw[sw.axis] + (sw.y - y) / Math.max(120, innerHeight));
     };
     const finish = (x, y, id) => {
-      const st = sw; sw = null;
+      const st = sw;
       if (!st || st.id !== id) return;
+      move(x, y); sw = null;
+      if (st.claimed) swipeUntil = performance.now() + 500;
+      if (st.axis === 'brightness' || st.axis === 'volume') return;
       const dx = x - st.x, dy = y - st.y;
       if (Math.abs(dx) < Math.max(40, Math.min(100, innerWidth * 0.08)) || Math.abs(dx) < Math.abs(dy) * 1.3 || performance.now() - st.at > 1200) return;
       skip(dx > 0 ? 20 : -20);
@@ -476,15 +634,17 @@
     window.addEventListener('touchstart', e => { if (e.touches.length === 1) begin(e.touches[0].clientX, e.touches[0].clientY, e.target, e.composedPath(), 'touch'); else sw = null; }, { capture: true, passive: true });
     window.addEventListener('touchmove', e => {
       if (!sw || sw.id !== 'touch' || e.touches.length !== 1) return;
-      const dx = e.touches[0].clientX - sw.x, dy = e.touches[0].clientY - sw.y;
-      if (!sw.claimed && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) sw.claimed = true;
-      if (sw.claimed && e.cancelable) { e.preventDefault(); e.stopPropagation(); } // sideways is ours: the site doesn't also scrub or scroll
+      move(e.touches[0].clientX, e.touches[0].clientY);
+      if (sw.claimed && e.cancelable) { e.preventDefault(); e.stopPropagation(); }
     }, { capture: true, passive: false });
     window.addEventListener('touchend', e => { if (e.changedTouches.length) finish(e.changedTouches[0].clientX, e.changedTouches[0].clientY, 'touch'); }, { capture: true, passive: true });
     window.addEventListener('touchcancel', () => { sw = null; }, { capture: true, passive: true });
     const hasTouchEvents = 'ontouchstart' in window;
     window.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' || !e.isPrimary || (e.pointerType === 'touch' && hasTouchEvents)) return; begin(e.clientX, e.clientY, e.target, e.composedPath(), e.pointerId); }, true);
+    window.addEventListener('pointermove', e => { if (sw && sw.id === e.pointerId) { move(e.clientX, e.clientY); if (sw.claimed && e.cancelable) { e.preventDefault(); e.stopPropagation(); } } }, true);
+    window.addEventListener('pointercancel', () => { sw = null; }, true);
     window.addEventListener('pointerup', e => { if (sw && sw.id === e.pointerId) finish(e.clientX, e.clientY, e.pointerId); }, true);
+    window.addEventListener('click', e => { if (performance.now() < swipeUntil && !noSwipe(e.target)) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
     // ---------------- skip intros / recaps / credits and go to the next episode (host's tab only)
     // The service's own buttons are pressed, as you would; the room follows this tab like any skip.
     const SKIP_SELECTORS = [
@@ -504,6 +664,9 @@
     const NEVER = /watch credits|\bads?\b|advert|sponsor/i;
     // a button we pressed counts as pressed until it goes away (sites reuse the same button next time)
     const clicked = new Set();
+    const completedSkips = new Set();
+    let skipTitle = location.pathname;
+    let endingVideo = null, previousEndingVideo = null;
     const forgetGone = () => { for (const el of clicked) if (!el.isConnected || !visible(el)) clicked.delete(el); };
     let lastAuto = 0;
     const visible = el => { const r = el.getBoundingClientRect(); if (r.width < 8 || r.height < 8) return false; const cs = getComputedStyle(el); return cs.visibility !== 'hidden' && cs.display !== 'none' && +cs.opacity > 0.05; };
@@ -513,38 +676,70 @@
       if (SERVICE === 'disney') document.querySelectorAll('*').forEach(el => { if (el.shadowRoot) out.push(...el.shadowRoot.querySelectorAll('button, [role="button"]')); });
       return out;
     };
-    const nearEnd = () => { const v = [...document.querySelectorAll('video')].find(x => x.duration > 60); return !!v && (v.duration - v.currentTime < 300 || v.currentTime / v.duration > 0.9); };
-    const findAuto = () => {
-      for (const sel of SKIP_SELECTORS) for (const el of document.querySelectorAll(sel)) if (!clicked.has(el) && visible(el) && !NEVER.test(label(el))) return { el, what: /recap|summary/i.test(label(el)) ? 'Skipped the recap' : /credit|ending|outro/i.test(label(el)) ? 'Skipped the credits' : 'Skipped the intro' };
-      if (nearEnd()) for (const sel of NEXT_SELECTORS) for (const el of document.querySelectorAll(sel)) if (!clicked.has(el) && visible(el) && !NEVER.test(label(el))) return { el, what: 'Next episode' };
+    const nearEnd = v => v && v.duration > 60 && (SERVICE === 'netflix'
+      ? v.currentTime / v.duration >= 0.8 && v.duration - v.currentTime < 300
+      : v.duration - v.currentTime < 300 || v.currentTime / v.duration > 0.9);
+    const usable = el => !clicked.has(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && visible(el) && !NEVER.test(label(el));
+    const skipKind = text => /recap|summary/i.test(text) ? 'Skipped the recap' : /credit|ending|outro/i.test(text) ? 'Skipped the credits' : 'Skipped the intro';
+    const findAuto = atEnd => {
+      for (const sel of SKIP_SELECTORS) for (const el of document.querySelectorAll(sel)) {
+        const what = skipKind(label(el));
+        if (usable(el) && !completedSkips.has(what) && (SERVICE !== 'netflix' || what !== 'Skipped the credits' || atEnd)) return { el, what };
+      }
+      if (atEnd && !completedSkips.has('Next episode')) for (const sel of NEXT_SELECTORS) {
+        for (const el of document.querySelectorAll(sel)) if (usable(el)) return { el, what: 'Next episode' };
+      }
       for (const el of allButtons()) {
-        if (clicked.has(el) || !visible(el)) continue;
+        if (!usable(el)) continue;
         const t = label(el);
-        if (!t || t.length > 40 || NEVER.test(t)) continue;
-        if (SKIP_TEXT.test(t)) return { el, what: /recap|summary/i.test(t) ? 'Skipped the recap' : /credit|ending|outro/i.test(t) ? 'Skipped the credits' : 'Skipped the intro' };
+        if (!t || t.length > 40) continue;
+        if (SKIP_TEXT.test(t)) {
+          const what = skipKind(t);
+          if (!completedSkips.has(what) && (SERVICE !== 'netflix' || what !== 'Skipped the credits' || atEnd)) return { el, what };
+        }
         // "Next episode" also sits in the player's control bar all the time: only near the end, and
         // not the one in the controls (Netflix's is data-uia="control-next")
-        if (NEXT_TEXT.test(t) && nearEnd() && !el.closest('[data-uia="control-next"], [data-uia*="controls-standard"]')) return { el, what: 'Next episode' };
+        if (NEXT_TEXT.test(t) && atEnd && !completedSkips.has('Next episode') && !el.closest('[data-uia="control-next"], [data-uia*="controls-standard"]')) return { el, what: 'Next episode' };
       }
       return null;
     };
     setInterval(() => {
       if (!bound || !ui || !ui.autoSkip || !bigVideo()) return;
+      if (skipTitle !== location.pathname) {
+        previousEndingVideo = SERVICE === 'netflix' ? endingVideo : null;
+        endingVideo = null; completedSkips.clear(); clicked.clear(); skipTitle = location.pathname;
+      }
+      const v = [...document.querySelectorAll('video')].find(video => video.duration > 60);
+      const atEnd = nearEnd(v);
+      if (previousEndingVideo && v === previousEndingVideo && (atEnd || v.seeking || v.readyState < 2)) return;
+      if (v) previousEndingVideo = null;
+      endingVideo = atEnd ? v : null;
       forgetGone();
       const now = performance.now();
       if (now - lastAuto < 2500) return;
-      const hit = findAuto();
+      const hit = findAuto(atEnd && !v.seeking);
       if (!hit) return;
       clicked.add(hit.el); lastAuto = now;
+      completedSkips.add(hit.what);
+      if (hit.what !== 'Next episode') window.dispatchEvent(new Event('wp-auto-skip'));
       try { hit.el.click(); } catch { return; }
       show(hit.what === 'Next episode' ? 'Next episode' : hit.what.replace('Skipped the ', 'Skipped ').replace(/^./, c => c.toUpperCase()));
       act({ op: 'auto-skipped', what: hit.what });
     }, 600);
 
     window.addEventListener('wheel', e => {
-      if (!bound || e.ctrlKey || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+      if (!bound || !ui || e.ctrlKey || noSwipe(e.target)) return;
       if (host && e.composedPath().includes(host)) return;
       if (!bigVideo()) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) * 1.3) {
+        e.preventDefault(); e.stopPropagation();
+        const side = e.clientX < innerWidth / 2 ? 'brightness' : 'volume';
+        if (side === 'volume' && performance.now() - levelAt > 500) level = currentLevel();
+        const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1);
+        adjust(side, (side === 'brightness' ? brightness : level) + Math.max(-.1, Math.min(.1, -pixels * .002)));
+        return;
+      }
+      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
       e.preventDefault(); e.stopPropagation();
       const now = performance.now();
       if (now - lastWheel > 500) { sum = 0; fired = false; }
@@ -593,8 +788,8 @@
       .dot.show { display: block; }
       .reacts { display: flex; flex-wrap: wrap; max-width: min(430px, calc(100vw - 16px)); gap: 4px; padding: 5px; border-radius: 18px; background: rgba(12,13,16,.9); border: 1px solid rgba(255,255,255,.14); box-shadow: 0 8px 24px rgba(0,0,0,.45); }
       .reacts button { width: 38px; height: 38px; font-size: 21px; background: rgba(255,255,255,.08); }
-      .faces { display: flex; gap: 6px; flex-wrap: wrap; max-width: 560px; }
-      .face { position: relative; width: 150px; aspect-ratio: 16 / 10; border-radius: 10px; overflow: hidden; background: #16181d; border: 1px solid rgba(255,255,255,.14); box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+      .faces { display: flex; gap: 6px; flex-wrap: wrap; max-width: min(560px, calc(100vw - 12px)); }
+      .face { position: relative; width: 150px; min-width: 80px; max-width: min(340px, calc(100vw - 12px)); aspect-ratio: 16 / 10; border-radius: 10px; overflow: hidden; resize: horizontal; background: #16181d; border: 1px solid rgba(255,255,255,.14); box-shadow: 0 8px 24px rgba(0,0,0,.45); }
       .face video { width: 100%; height: 100%; object-fit: cover; display: block; }
       .face.self video { transform: scaleX(-1); }
       .face-avatar { position: absolute; inset: 0; display: grid; place-items: center; background: linear-gradient(145deg, #20242c, #111318); }
@@ -608,6 +803,7 @@
       .list .sys { color: #8a8f99; font-size: 12px; text-align: center; }
       form { position: relative; display: flex; align-items: center; gap: 6px; padding: 8px; border-top: 1px solid rgba(255,255,255,.1); }
       input { flex: 1; min-width: 0; height: 34px; border-radius: 9px; border: 1px solid rgba(255,255,255,.18); background: #1b1d23; color: #fff; padding: 0 10px; font-size: 13.5px; outline: none; }
+      input:focus { border-color: var(--brand); }
       form .send { border-radius: 9px; width: auto; padding: 0 12px; height: 34px; background: var(--brand); color: var(--brand-ink); font-weight: 700; font-size: 13px; }
       form .emoji-toggle { width: 34px; height: 34px; border-radius: 9px; flex: none; }
       form .emoji-toggle svg { width: 18px; height: 18px; }
@@ -655,7 +851,7 @@
       if (text) act({ op: 'chat', text });
       i.value = ''; i.dispatchEvent(new Event('input'));
     });
-    chatFocus = WpOverlayFocus.create({ host, root, active: () => chatOpen,
+    chatFocus = WpOverlayFocus.create({ host, root, active: () => chatOpen && !!ui?.canChat,
       close: () => { chatOpen = false; chatEmojiOpen = false; render(); } });
     // drag anywhere by the grip; remembered for next time (as a share of the screen)
     const grip = root.querySelector('.grip');
@@ -699,7 +895,7 @@
   let seenChat = 0;
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   function render() {
-    if (!wanted()) { if (host) { try { host.hidePopover?.(); } catch {} host.remove(); } return; }
+    if (!wanted()) { if (host) { chatFocus.release(); try { host.hidePopover?.(); } catch {} host.remove(); } return; }
     if (!host) { build(); }
     const parent = document.fullscreenElement || document.documentElement;
     if (host.parentNode !== parent) {
@@ -750,7 +946,7 @@
     const people = ((ui && ui.people) || []).map(p => {
       const key = p.id || `name:${p.name}`, cam = active.get(key) || (p.me ? selfCamera : null);
       active.delete(key); if (cam) active.delete(camKey(cam));
-      return { ...cam, key, name: p.me ? 'You' : p.name, self: !!p.me, cam: !!(p.cam || cam), mic: !!p.mic };
+      return { ...cam, key, name: p.me ? 'You' : p.name, self: !!p.me, cam: p.camVisible !== false && !!(p.cam || cam), mic: !!p.mic };
     });
     for (const cam of active.values()) people.push({ ...cam, key: cam.id || `name:${cam.name}`, cam: true, mic: true });
     const want = facesOpen ? people : [];
@@ -767,13 +963,13 @@
       el.classList.toggle('self', !!c.self);
       el.querySelector('.face-label span').textContent = c.name;
       const av = el.querySelector('.face-avatar');
-      av.hidden = !!c.cam;
+      const v = el.querySelector('video'), s = c.cam && streams.get(c.sid);
+      av.hidden = !!s;
       const avText = av.querySelector('b'); avText.textContent = initials(c.name); avText.style.background = `hsl(${hue(c.name)} 65% 68%)`;
       el.querySelector('.face-label i').hidden = !!c.mic;
-      const v = el.querySelector('video'), s = streams.get(c.sid);
-      v.style.visibility = c.cam ? 'visible' : 'hidden';
-      if (!c.cam && v.srcObject) v.srcObject = null;
-      else if (c.cam && s && v.srcObject !== s) { v.srcObject = s; v.play().catch(() => {}); }
+      v.style.visibility = s ? 'visible' : 'hidden';
+      if (!s && v.srcObject) v.srcObject = null;
+      else if (s && v.srcObject !== s) { v.srcObject = s; v.play().catch(() => {}); }
     }
   }
   function closeRtc() { if (pc) try { pc.close(); } catch {} pc = null; streams.clear(); pendingIce = []; }
@@ -781,11 +977,14 @@
     try {
       if (d.none) { closeRtc(); if (host) renderFaces(); return; }
       if (d.sdp && d.sdp.type === 'offer') {
+        const earlyIce = pc ? [] : pendingIce;
         closeRtc();
+        pendingIce = earlyIce;
         const conn = new RTCPeerConnection();
         pc = conn;
         conn.ontrack = e => { const st = e.streams && e.streams[0]; if (st) { streams.set(st.id, st); if (host && ui) renderFaces(); } };
         conn.onicecandidate = e => { if (e.candidate && pc === conn) send({ type: 'dock-rtc', data: { ice: e.candidate.toJSON() } }); };
+        conn.onconnectionstatechange = () => { if (conn.connectionState === 'failed' && pc === conn) send({ type: 'dock-rtc', data: { restart: true } }); };
         await conn.setRemoteDescription(d.sdp);
         await conn.setLocalDescription(await conn.createAnswer());
         send({ type: 'dock-rtc', data: { sdp: { type: conn.localDescription.type, sdp: conn.localDescription.sdp } } });
@@ -796,11 +995,13 @@
     } catch { /* cameras just don't show */ }
   }
   // hide the buttons when the mouse rests (never while you're typing or pointing at them)
-  let idleTimer = null, hovering = false, chatFocus = null;
+  let idleTimer = null, hovering = false, chatFocus = null, lastWakeAt = -Infinity;
   function wake() {
     const wrap = root && root.querySelector('.wrap');
     if (!wrap) return;
+    lastWakeAt = performance.now();
     wrap.classList.remove('idle');
+    wrap.classList.remove('native-controls-hidden');
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       const typing = root.activeElement && root.activeElement.id === 'input';
@@ -830,14 +1031,17 @@
   }
   setInterval(() => {
     const wrap = root && root.querySelector('.wrap'); if (!wrap) return;
+    chatFocus?.restore();
     const visible = netflixControlsVisible();
     if (visible == null) return;
     wrap.classList.remove('idle');
-    wrap.classList.toggle('native-controls-hidden', !visible && !hovering && !chatOpen);
-    chatFocus?.restore();
+    wrap.classList.toggle('native-controls-hidden', !visible && !hovering && !chatOpen && performance.now() - lastWakeAt >= 3000);
   }, 160);
   for (const ev of ['mousemove', 'pointermove', 'pointerdown', 'keydown', 'wheel', 'touchstart']) document.addEventListener(ev, wake, { capture: true, passive: true });
-  document.addEventListener('fullscreenchange', () => { render(); if (host && host.isConnected) restore(); wake(); });
+  document.addEventListener('fullscreenchange', () => {
+    render(); if (host && host.isConnected) restore(); wake();
+    if (document.fullscreenElement && wanted() && facesOpen) send({ type: 'want-cams' });
+  });
   addEventListener('resize', () => { if (host && host.isConnected) restore(); });
   connect();
 })();

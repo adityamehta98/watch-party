@@ -86,45 +86,58 @@ function allowedServiceUrl(url, custom) {
     const u = new URL(url);
     // the host's custom site: any web page, but never the Watch Party itself
     if (custom) return /^https?:$/.test(u.protocol) && !wpServiceOf(u.hostname) && u.origin !== partyOrigin();
-    return u.protocol === 'https:' && !!wpServiceOf(u.hostname) && wpServiceOf(u.hostname) !== 'youtube';
+    return u.protocol === 'https:' && !!wpServiceOf(u.hostname);
   } catch { return false; }
 }
 function partyOrigin() { try { return new URL(partyUrl).origin; } catch { return ''; } }
 // Show a page in the window. A custom site may refuse to be shown inside another page: the extension
 // first allows that (for this window only), then the page loads.
-let loadSeq = 0, customUrl = '', currentStrict = false;
+let loadSeq = 0, customUrl = '', currentStrict = false, netflixFrameOrigin = '';
 // Pop-up protection is enforced by the extension background. Do not use the iframe `sandbox`
 // attribute here: players can see it and some deliberately refuse to run in a sandboxed frame.
 function load(url, custom, strict) {
   const seq = ++loadSeq;
+  netflixFrameOrigin = '';
   customUrl = custom ? url : '';
   currentStrict = !!(custom && strict);
   svc.removeAttribute('sandbox');
   // the extension first lets the site load inside this window, then it loads
   frameFailure = '';
+  siteAccessHost = '';
   helpClosed = false;
   help.hidden = true;
+  helpSettings.hidden = true;
   document.getElementById('helpSeparate').hidden = true;
   const go = result => {
     if (seq !== loadSeq) return;
+    if (result?.siteAccess) { showSiteAccessFailure(result.siteAccess); return; }
     if (!result || !result.ok) { showFrameFailure(result?.error || 'The extension could not prepare the player.'); return; }
     svc.src = url;
   };
   chrome.runtime.sendMessage(custom
     ? { wp: 'frame-allow', url, party: partyUrl, blockPopups: currentStrict }
-    : { wp: 'theater-hello', party: partyUrl, custom: null, blockPopups: false }).then(go, error => {
+    : { ...theaterHello(), serviceUrl: url }).then(go, error => {
       if (seq === loadSeq) showFrameFailure(String(error?.message || error));
     });
 }
-// Remind the extension now and then that this window is here (and what it shows): the browser puts the
-// extension's background part to sleep after a while, and it starts again knowing nothing.
-setInterval(() => { chrome.runtime.sendMessage({ wp: 'theater-hello', party: partyUrl, custom: customUrl || null, blockPopups: currentStrict }).catch(() => {}); }, 10000);
+const theaterHello = () => ({ wp: 'theater-hello', party: partyUrl, custom: customUrl || null, blockPopups: currentStrict });
+function connectTheater() {
+  if (!chrome.runtime.connect) return;
+  try {
+    const port = chrome.runtime.connect({ name: 'theater' });
+    port.onDisconnect.addListener(() => setTimeout(connectTheater, 500));
+    port.postMessage(theaterHello());
+  } catch { /* The extension reload flow reconnects the theater document. */ }
+}
 const svcOf = u => { try { return wpServiceOf(new URL(u).hostname) || 'custom'; } catch { return ''; } };
-function navigateService(url, custom, strict) {
-  if (svcOf(url) !== 'netflix' || svcOf(currentSvcUrl) !== 'netflix') { load(url, custom, strict); return; }
-  chrome.runtime.sendMessage({ wp: 'service-navigate', url }).then(result => {
-    if (!result?.ok) showFrameFailure(result?.error || 'Netflix navigation is not connected.');
-  }, error => showFrameFailure(error.message));
+async function navigateService(url, custom, strict) {
+  if (svcOf(url) !== 'netflix' || svcOf(svc.src) !== 'netflix' || frameFailure) { load(url, custom, strict); return; }
+  const navigate = () => chrome.runtime.sendMessage({ wp: 'service-navigate', url });
+  try {
+    let result = await navigate();
+    if (!result?.ok && (await chrome.runtime.sendMessage(theaterHello()))?.ok && currentSvcUrl === url) result = await navigate();
+    if (!result?.ok && currentSvcUrl === url) showFrameFailure(result?.error || 'Netflix navigation is not connected.');
+  } catch (error) { if (currentSvcUrl === url) showFrameFailure(error.message); }
 }
 function allowedPartyUrl(url) {
   try {
@@ -145,17 +158,25 @@ if (!allowedPartyUrl(partyUrl)) {
   partyFrame.src = u.toString();
 }
 chrome.runtime.sendMessage({ wp: 'theater-hello', party: partyUrl }).catch(() => {});
+connectTheater();
 
-let currentSvcUrl = '', waitingSince = 0, helpClosed = false, lastStage = null, frameFailure = '';
+let currentSvcUrl = '', waitingSince = 0, helpClosed = false, lastStage = null, frameFailure = '', siteAccessHost = '';
 // Keep failures and retry inside the Watch Party window, including while browsing or signing in.
 function showFrameFailure(error) {
   frameFailure = String(error || 'The service page did not load.').slice(0, 240);
   checkStuck();
 }
+function showSiteAccessFailure(url, browserError = '') {
+  try { siteAccessHost = new URL(url).hostname; } catch { siteAccessHost = ''; }
+  if (!siteAccessHost) { showFrameFailure(browserError); return; }
+  const instructions = `Open Watch Party Sync settings. Under Site access, allow https://${siteAccessHost}, then choose Retry here.`;
+  showFrameFailure(browserError ? `The browser blocked the page (${browserError}). Check the extension’s site access. ${instructions}` : instructions);
+}
 function checkStuck() {
   const m = lastStage;
   const stuck = !!(m && m.show && !helpClosed && (frameFailure || (!m.linked && !m.browsing && !m.signin && waitingSince && Date.now() - waitingSince > 90000)));
   help.hidden = !stuck;
+  helpSettings.hidden = !stuck || !siteAccessHost;
   document.getElementById('helpSeparate').hidden = !stuck || svcOf(m.url) !== 'netflix';
   document.getElementById('helpText').textContent = frameFailure
     ? `Could not load the service here: ${frameFailure}` : 'Video has not connected yet. Retry inside Watch Party.';
@@ -163,7 +184,18 @@ function checkStuck() {
 }
 setInterval(checkStuck, 2000);
 const help = document.getElementById('help');
+const helpSettings = document.getElementById('helpSettings');
 document.getElementById('helpX').addEventListener('click', () => { helpClosed = true; help.hidden = true; });
+helpSettings.addEventListener('click', async () => {
+  if (help.hidden || helpSettings.hidden) return;
+  const url = 'chrome://extensions/?id=' + chrome.runtime.id;
+  try {
+    const tab = await chrome.tabs.getCurrent();
+    await chrome.tabs.create({ url, windowId: tab?.windowId });
+  } catch {
+    document.getElementById('helpText').textContent = `Open ${url} in this browser. Under Site access, allow https://${siteAccessHost}, then retry here.`;
+  }
+});
 document.getElementById('helpSeparate').addEventListener('click', () => {
   if (help.hidden || document.getElementById('helpSeparate').hidden) return;
   partyFrame.contentWindow.postMessage({ wpTheater: 'open-netflix-separate' }, partyOrigin());
@@ -174,26 +206,53 @@ document.getElementById('helpRetry').addEventListener('click', () => {
   load(currentSvcUrl, !!customUrl, currentStrict);
 });
 let theaterTabId = null;
+let sideChatFocused = false, playerFocusTimer = null;
+function setSideChatFocused(active) {
+  sideChatFocused = active;
+  if (netflixFrameOrigin) svc.contentWindow.postMessage({ wpTheater: 'side-chat-focus', active }, netflixFrameOrigin);
+}
+function restoreSideChat() {
+  clearTimeout(playerFocusTimer);
+  playerFocusTimer = setTimeout(() => {
+    if (sideChatFocused && document.hasFocus() && document.activeElement === svc && !document.fullscreenElement && !box.hidden) {
+      partyFrame.contentWindow.postMessage({ wpTheater: 'restore-chat-focus' }, partyOrigin());
+    }
+  }, 0);
+}
+function releaseSideChat() {
+  if (!sideChatFocused) return;
+  setSideChatFocused(false);
+  partyFrame.contentWindow.postMessage({ wpTheater: 'release-chat-focus' }, partyOrigin());
+}
 chrome.tabs.getCurrent().then(tab => { theaterTabId = tab?.id ?? null; });
 chrome.runtime.onMessage.addListener((m, sender) => {
   if (sender.id !== chrome.runtime.id || m?.wp !== 'theater-frame-error' || m.tabId !== theaterTabId || !lastStage?.show) return;
   if (svcOf(m.url) !== svcOf(currentSvcUrl)) return;
-  showFrameFailure(m.error);
+  if (svcOf(m.url) === 'netflix' && m.error === 'net::ERR_BLOCKED_BY_RESPONSE') showSiteAccessFailure(m.url, m.error);
+  else showFrameFailure(m.error);
 });
 window.addEventListener('message', e => {
+  if (e.source === svc.contentWindow && e.data?.wpTheater && svcOf(currentSvcUrl) === 'netflix' && svcOf(e.origin) === 'netflix') {
+    if (e.data.wpTheater === 'player-focus-ready') {
+      netflixFrameOrigin = e.origin;
+      setSideChatFocused(sideChatFocused);
+    } else if (e.data.wpTheater === 'player-interaction') releaseSideChat();
+    else if (e.data.wpTheater === 'player-focus' && sideChatFocused) restoreSideChat();
+    return;
+  }
   if (e.source !== partyFrame.contentWindow || e.origin !== partyOrigin() || !e.data || typeof e.data.wpTheater !== 'string') return;
   const m = e.data;
-  if (m.wpTheater === 'stage') {
+  if (m.wpTheater === 'chat-focus') {
+    setSideChatFocused(m.active === true);
+  } else if (m.wpTheater === 'chat-blur') {
+    if (sideChatFocused && svcOf(currentSvcUrl) === 'netflix') restoreSideChat();
+  } else if (m.wpTheater === 'stage') {
     const show = !!m.show && allowedServiceUrl(m.url, !!m.custom);
-    // A Netflix episode change first uses Netflix's own Next control inside the existing frame. Keep
-    // this outer frame intact while that native transition is settling so its profile/PIN session is
-    // not recreated. The party removes `transitioning` after success or an eight-second fallback.
-    const nativeTransition = show && !!m.transitioning && svcOf(m.current || currentSvcUrl) === svcOf(m.url);
     // The room's title changed. If the frame is already on that page (the host clicked it in there
     // and the room followed), leave it alone; reloading would restart the video.
     // Never reload in the middle of signing in (that sent people back to the start of the sign-in, again
     // and again); the party takes them to the title once they're in.
-    if (show && !nativeTransition && (m.url !== currentSvcUrl || !!m.strict !== currentStrict)) {
+    if (show && (m.url !== currentSvcUrl || !!m.strict !== currentStrict)) {
       if (!currentSvcUrl || !!m.strict !== currentStrict) load(m.url, !!m.custom, !!m.strict);
       // (not in the middle of signing in, unless the room switched to another service altogether)
       else if ((!m.signin || svcOf(m.current) !== svcOf(m.url)) && wpCanonicalUrl(m.current) !== wpCanonicalUrl(m.url)) navigateService(m.url, !!m.custom, !!m.strict);
@@ -201,19 +260,24 @@ window.addEventListener('message', e => {
       waitingSince = 0; helpClosed = false;
     }
     box.hidden = !show;
+    const catalog = document.getElementById('catalogStatus');
+    const launchStatus = show ? String(m.catalog || '').slice(0, 350) : '';
+    if (catalog.textContent !== launchStatus) catalog.textContent = launchStatus;
+    catalog.hidden = !launchStatus;
     // the party opened a window (Invite, say): step aside while it's open. The show keeps playing.
     box.style.visibility = m.cover ? 'hidden' : '';
     if (show && m.rect) {
       const r = m.rect;
       Object.assign(box.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     }
-    if (!show && currentSvcUrl && !m.keep) { currentSvcUrl = ''; customUrl = ''; currentStrict = false; frameFailure = ''; loadSeq++; svc.src = 'about:blank'; }
+    if (!show && currentSvcUrl && !m.keep) { currentSvcUrl = ''; customUrl = ''; currentStrict = false; frameFailure = ''; siteAccessHost = ''; netflixFrameOrigin = ''; loadSeq++; svc.src = 'about:blank'; }
     lastStage = { ...m, show };
     if (show && !m.linked && !m.signin) { if (!waitingSince) waitingSince = Date.now(); } else waitingSince = 0;
     checkStuck();
   } else if (m.wpTheater === 'goto') {
     if (allowedServiceUrl(m.url, !!m.custom)) { navigateService(m.url, !!m.custom, !!m.strict); currentSvcUrl = m.url; }
   } else if (m.wpTheater === 'fullscreen') {
+    releaseSideChat();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else box.requestFullscreen().catch(() => {});
   } else if (m.wpTheater === 'pip') {

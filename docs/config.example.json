@@ -1,5 +1,6 @@
 {
   "port": 8765,
+  "hostBrowser": "default",
   "bind": "0.0.0.0",
   "folders": [
     "D:\\Movies"
@@ -16,16 +17,14 @@
   "freeMedia": true,
   "movieTvSources": [],
   "linkMode": "secure",
-  "upnp": true,
+  "upnp": false,
+  "upnpInterface": "",
   "publicHost": "",
   "publicUrl": "",
   "publicLink": false,
   "tunnel": "none",
   "uploadMbps": 0,
   "maxChunkMB": 32,
-  "webcamMode": "auto",
-  "extraIceServers": [],
-  "cloudflareTurn": null,
   "room": {
     "autoWait": true,
     "requireApproval": true,
