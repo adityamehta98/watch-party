@@ -31,12 +31,14 @@ function isPrivate(ip) {
     (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] === 127 || (p[0] === 169 && p[1] === 254) || p[0] === 0;
 }
 
-function discover(timeoutMs = 3500) {
+function discover(timeoutMs = 3500, interfaceAddress = '') {
   return new Promise(resolve => {
     const found = new Map(); // location -> { location, localAddress }
     const sockets = [];
     const ifaces = localIPv4s();
-    const binds = ifaces.length ? ifaces.map(i => i.address) : ['0.0.0.0'];
+    const binds = interfaceAddress ? ifaces.filter(i => i.address === interfaceAddress).map(i => i.address)
+      : ifaces.length ? ifaces.map(i => i.address) : ['0.0.0.0'];
+    if (!binds.length) { resolve([]); return; }
     for (const addr of binds) {
       const s = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       sockets.push(s);
@@ -54,6 +56,7 @@ function discover(timeoutMs = 3500) {
         }
       });
       s.bind(0, addr, () => {
+        if (addr !== '0.0.0.0') { try { s.setMulticastInterface(addr); } catch { s.close(); return; } }
         for (const st of SEARCH_TARGETS) {
           const req = `M-SEARCH * HTTP/1.1\r\nHOST: ${SSDP_ADDR}:${SSDP_PORT}\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ${st}\r\n\r\n`;
           for (let i = 0; i < 2; i++) setTimeout(() => s.send(req, SSDP_PORT, SSDP_ADDR, () => {}), i * 400);
@@ -135,11 +138,11 @@ class PortMapper extends EventEmitter {
   set(patch) { Object.assign(this.state, patch); this.emit('change', this.state); }
 
   // ports: [{ port, protocol: 'TCP'|'UDP' }]
-  async start(ports) {
+  async start(ports, interfaceAddress = '') {
     this.ports = ports;
     this.set({ status: 'searching', error: null });
     try {
-      const devices = await discover();
+      const devices = await discover(3500, interfaceAddress);
       if (!devices.length) { this.set({ status: 'no-upnp', error: 'No router answered. UPnP may be turned off in your router settings.' }); return this.state; }
       let lastErr = null;
       for (const d of devices) {

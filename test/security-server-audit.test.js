@@ -64,7 +64,7 @@ test('same browser session can resume an admitted guest without losing approval'
 });
 test('DNS-rebinding hostnames that merely begin with 127 are not local host headers',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../server/index.js'),'utf8');
- const text=source.slice(source.indexOf('function isLocalHostHeader('),source.indexOf('const PUBLIC_STUN'));
+ const text=source.slice(source.indexOf('function isLocalHostHeader('),source.indexOf('async function info()'));
  const context=vm.createContext({net:require('node:net'),process:{env:{}}});vm.runInContext(text,context);
  assert.equal(context.isLocalHostHeader('127.attacker.example'),false);assert.equal(context.isLocalHostHeader('127.0.0.1:8765'),true);
 });

@@ -1,5 +1,7 @@
 'use strict';
 
+const { ARTWORK_VERSION, resolveNetflixArtwork } = require('./netflix-artwork');
+
 const SITE = 'https://www.netflix.com';
 const titlePath = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?title\/(\d{1,12})\/?$/i;
 const label = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) : '';
@@ -24,6 +26,7 @@ function cleanNetflixMetadata(value) {
     ...(/^\d{1,12}$/.test(String(value.seriesId || '')) && episode ? { seriesId: String(value.seriesId) } : {}),
     ...(episode && typeof value.finalEpisode === 'boolean' ? { finalEpisode: value.finalEpisode } : {}),
     ...(Number.isFinite(value.checkedAt) && value.checkedAt > 0 ? { checkedAt: value.checkedAt } : {}),
+    ...(value.artworkVersion === ARTWORK_VERSION ? { artworkVersion: ARTWORK_VERSION } : {}),
     season: episode && Number.isSafeInteger(value.season) && value.season > 0 && value.season < 1000 ? value.season : null };
 }
 
@@ -127,9 +130,18 @@ async function fetchNetflixMetadata(watchUrl, { request = fetch } = {}) {
       chunks.push(Buffer.from(chunk));
     }
     const episodes = [];
-    const metadata = parseNetflixTitle(Buffer.concat(chunks).toString('utf8'), titlePath.exec(url.pathname)[1], watchId,
+    const html = Buffer.concat(chunks).toString('utf8');
+    const titleId = titlePath.exec(url.pathname)[1];
+    const metadata = parseNetflixTitle(html, titleId, watchId,
       (id, value) => episodes.push({ id, value }));
-    if (metadata) for (const value of [metadata, ...episodes.map(episode => episode.value)]) value.checkedAt = Date.now();
+    if (metadata) {
+      const portrait = await resolveNetflixArtwork(html, titleId, { request, signal, cleanUrl: posterUrl });
+      for (const value of [metadata, ...episodes.map(episode => episode.value)]) {
+        if (portrait) value.poster = portrait;
+        value.checkedAt = Date.now();
+        value.artworkVersion = ARTWORK_VERSION;
+      }
+    }
     if (request === fetch && metadata) {
       for (const { id, value } of [{ id: watchId, value: metadata }, ...episodes]) {
         cache.set(id, { value, until: Date.now() + 6 * 3600e3 });

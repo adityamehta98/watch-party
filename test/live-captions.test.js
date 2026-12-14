@@ -69,6 +69,31 @@ test('silent audio is never sent for transcription and streaming services are re
   captioner.stop();
 });
 
+test('live captions honor provider retry timing and increase the delay for repeated throttling', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const room = fakeRoom({ id: 'movie01', kind: 'file', file: '/movie.mkv', duration: 120 });
+  let calls = 0;
+  const captions = new LiveCaptioner({ ffmpeg: 'stub', sttKey: 'fake', room, tickMs: 60000,
+    extract: async () => loudPcm(2), transcribe: async () => {
+      calls++;
+      if (calls < 3) throw Object.assign(Error('throttled'), { status: 429, retryAfter: calls === 1 ? 20 : 0 });
+      return [];
+    } });
+  t.after(() => captions.stop());
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  captions.start(); await drain();
+  assert.equal(room.broadcasts.at(-1).reason, 'rate-limited');
+  t.mock.timers.tick(19999); captions.tick(); await drain();
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1); captions.tick(); await drain();
+  assert.equal(calls, 2);
+  t.mock.timers.tick(29999); captions.tick(); await drain();
+  assert.equal(calls, 2);
+  t.mock.timers.tick(1); captions.tick(); await drain();
+  assert.equal(calls, 3);
+  assert.equal(captions.rateLimitCount, 0);
+});
+
 test('the room only lets the host start captions and never changes playback state', t => {
   const room = new Room({ config: { adminKey: 'admin-secret', roomKey: 'guestsecretkey1234', room: { requireApproval: false, aiFeatures: true } }, library: { list: () => ({ items: [] }) } });
   t.after(() => room.shutdown());

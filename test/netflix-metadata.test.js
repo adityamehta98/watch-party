@@ -124,3 +124,91 @@ test('Continue watching renders the show, episode, artwork, and original resume 
   assert.match(html, /data-playback-play="oldid"/);
   assert.doesNotMatch(html, /AkkaE1The/);
 });
+
+function movieArtworkPage({ id = 12345, boxshot, related = [] } = {}) {
+  const movie = { __typename: 'Movie', videoId: id, title: 'A Movie',
+    boxshot300: boxshot, similarVideos: related.map(value => typeof value === 'object' ? value : { __typename: 'Movie', videoId: value }) };
+  const models = { graphqlClcs: { data: { details: { clcsHookV2: { result: { screen: {
+    componentTree: { nodes: [{ data: movie }] },
+  } } } } } } };
+  return `<script type="application/ld+json">${JSON.stringify({ '@type': 'Movie', url: `https://www.netflix.com/title/${id}`, name: 'A Movie', image: poster })}</script>
+    <script>netflix.reactContext = ${JSON.stringify({ models })};</script>`;
+}
+
+const portrait = 'https://occ-1.nflxso.net/dnm/api/v6/portrait.jpg?r=abc';
+const plainBoxshot = (id, image) => ({ __typename: 'Movie', videoId: id, boxshot300: { url: image, width: 300, height: 420 } });
+const genreCard = (id, image, href = `https://www.netflix.com/title/${id}`) =>
+  `<a href="${href}" data-uia="titleId-${id}"><span style="background-image:url(${image})"></span></a>`;
+
+test('Netflix movie cards prefer their native portrait box shot over the schema billboard', async () => {
+  let calls = 0;
+  const metadata = await fetchNetflixMetadata('https://www.netflix.com/watch/12345', { request: async () => {
+    calls++;
+    return new Response(movieArtworkPage({ boxshot: { url: portrait, width: 300, height: 420 } }));
+  } });
+  assert.equal(metadata.poster, portrait);
+  assert.equal(metadata.artworkVersion, 2);
+  assert.equal(cleanNetflixMetadata(metadata).artworkVersion, 2);
+  assert.equal(cleanNetflixMetadata({ ...metadata, artworkVersion: 1 }).artworkVersion, undefined, 'promotional posters refresh after upgrade');
+  assert.equal(calls, 1);
+});
+
+test('related public title pages supply an exact-ID plain portrait without promotional shelf banners', async () => {
+  const calls = [];
+  const metadata = await fetchNetflixMetadata('https://www.netflix.com/watch/12345', { request: async (url, options) => {
+    calls.push(url);
+    assert.equal(options.headers.cookie, undefined);
+    assert.equal(options.redirect, 'manual');
+    return new Response(calls.length === 1 ? movieArtworkPage({ related: [777] }) :
+      movieArtworkPage({ id: 777, related: [plainBoxshot(99999, poster), plainBoxshot(12345, portrait)] }));
+  } });
+  assert.equal(metadata.poster, portrait);
+  assert.deepEqual(calls, ['https://www.netflix.com/title/12345', 'https://www.netflix.com/title/777']);
+});
+
+test('episode artwork uses the series portrait without changing the verified episode identity', async () => {
+  const html = page().replace('"videoId":81772075,', '"videoId":81772075,"similarVideos":[{"__typename":"Movie","videoId":777}],');
+  const metadata = await fetchNetflixMetadata('https://www.netflix.com/watch/82006999', { request: async url => {
+    if (url.endsWith('/title/82006999')) return Response.redirect('https://www.netflix.com/title/81772075');
+    return new Response(url.endsWith('/title/777') ? movieArtworkPage({ id: 777,
+      related: [plainBoxshot(81772075, portrait), plainBoxshot(82006999, poster)] }) : html);
+  } });
+  assert.equal(metadata.poster, portrait);
+  assert.equal(metadata.seriesId, '81772075');
+  assert.equal(metadata.episode, 2);
+  assert.equal(metadata.episodeTitle, 'Wounds and Scars');
+});
+
+test('portrait lookups reject promotional catalog images, wrong titles, untrusted hosts and oversized responses', async () => {
+  const pages = [
+    genreCard(99999, portrait),
+    genreCard(12345, portrait, 'https://evil.example/title/12345'),
+    genreCard(12345, portrait, 'https://www.netflix.com/title/99999'),
+    genreCard(12345, 'https://evil.example/poster.jpg'),
+    movieArtworkPage({ id: 777, related: [plainBoxshot(99999, portrait)] }),
+    movieArtworkPage({ id: 777, related: [plainBoxshot(12345, 'https://evil.example/poster.jpg')] }),
+  ];
+  for (const body of pages) {
+    let calls = 0;
+    const metadata = await fetchNetflixMetadata('https://www.netflix.com/watch/12345', { request: async () =>
+      new Response(++calls === 1 ? movieArtworkPage({ related: [777] }) : body) });
+    assert.equal(metadata.poster, poster);
+  }
+  let calls = 0;
+  const oversized = await fetchNetflixMetadata('https://www.netflix.com/watch/12345', { request: async () =>
+    ++calls === 1 ? new Response(movieArtworkPage({ related: [777] })) :
+      new Response(movieArtworkPage({ id: 777, related: [plainBoxshot(12345, portrait)] }), { headers: { 'content-length': String(7 * 1024 * 1024) } }) });
+  assert.equal(oversized.poster, poster);
+});
+
+test('unavailable plain artwork preserves playback metadata and checks at most three related titles', async () => {
+  const urls = [];
+  const metadata = await fetchNetflixMetadata('https://www.netflix.com/watch/12345', { request: async url => {
+    urls.push(url);
+    if (urls.length === 1) return new Response(movieArtworkPage({ related: [777, 777, 778, 779, 780] }));
+    throw new Error('Artwork unavailable');
+  } });
+  assert.equal(metadata.title, 'A Movie');
+  assert.equal(metadata.poster, poster);
+  assert.equal(urls.length, 4);
+});

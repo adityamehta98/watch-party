@@ -207,6 +207,12 @@ function buildHlsArgs({ source, info, options, videoCodec, stripDv, copyAudio = 
   return args;
 }
 
+function hlsReadiness(playlist, duration, speed) {
+  const seconds = [...playlist.matchAll(/^#EXTINF:([\d.]+)/gm)].reduce((sum, match) => sum + Number(match[1]), 0);
+  const required = Math.min(duration || 24, Math.max(24, speed > 0 && speed < 1 ? duration * (1 - speed) + 8 : 24));
+  return { ready: playlist.includes('#EXT-X-ENDLIST') || seconds + .1 >= required, seconds, required };
+}
+
 class Library extends EventEmitter {
   constructor({ config, tools, save }) {
     super();
@@ -243,10 +249,29 @@ class Library extends EventEmitter {
     return { folders: clean, missing: bad };
   }
 
-  async scan() {
-    if (this.scanning) return;
-    this.scanning = true;
-    this.emit('update');
+  scan() {
+    this.scanRequested = true;
+    if (this.scanTask) return this.scanTask;
+    this.scanTask = Promise.resolve().then(async () => {
+      this.scanning = true;
+      try {
+        this.emit('update');
+        while (this.scanRequested) {
+          this.scanRequested = false;
+          const found = await this.scanFolders(this.folders);
+          if (this.scanRequested) continue;
+          this.acceptScan(found);
+        }
+      } finally {
+        this.scanTask = null;
+        this.scanning = false;
+        this.emit('update');
+      }
+    });
+    return this.scanTask;
+  }
+
+  async scanFolders(folders) {
     const found = new Map();
     const walk = async (dir, depth, root) => {
       if (depth > 8) return;
@@ -279,7 +304,11 @@ class Library extends EventEmitter {
         }
       }
     };
-    for (const f of this.folders) await walk(f, 0, f);
+    for (const folder of folders) await walk(folder, 0, folder);
+    return found;
+  }
+
+  acceptScan(found) {
     this.items = found;
     for (const item of found.values()) {
       if (!item.prepared) item.prepared = this.loadPrepared(item);
@@ -288,8 +317,6 @@ class Library extends EventEmitter {
         if (this.probeCache[key]) { try { item.info = analyze(this.probeCache[key], item); } catch {} }
       }
     }
-    this.scanning = false;
-    this.emit('update');
     for (const item of found.values()) if (!item.info && !item.probeError) this.probe(item.id).catch(() => {});
   }
 
@@ -333,11 +360,15 @@ class Library extends EventEmitter {
   goodPrepared(item) {
     const p = item.prepared;
     if (!p) return null;
+    const video = p.video || item.info?.video;
+    if (p.file && video?.codec === 'h264' && video.bitDepth > 8) return null;
     if (p.file && item.info && item.info.video && item.info.video.dv && !p.dvStripped && p.mode !== 'encode') return null;
     return p;
   }
 
   goodHls(item, prepared = this.goodPrepared(item)) {
+    const video = prepared?.video || item.info?.video;
+    if (video && (!['h264', 'hevc'].includes(video.codec) || (video.codec === 'h264' && video.bitDepth > 8))) return null;
     if (item.info?.video?.dv && prepared?.hls?.dvStripped !== true) return null;
     return prepared?.hls?.dir === `${item.id}.hls` && fs.existsSync(path.join(this.cacheDir, prepared.hls.dir, 'index.m3u8')) ? prepared.hls : null;
   }
@@ -395,7 +426,7 @@ class Library extends EventEmitter {
     }
     if (prepared) for (const s of prepared.subs || []) subs.push({ key: s.key, label: String(s.label || '').replace(/^(.+) · \1$/i, '$1'), lang: s.lang, file: path.join(this.cacheDir, s.file) });
     for (const s of this.externalSubs(item)) subs.push({ key: s.key, label: s.label, lang: s.lang, file: s.external });
-    const v = (prepared && prepared.video) || info.video;
+    const v = this.liveHls(item)?.video || (prepared && prepared.video) || info.video;
     return {
       id, title: item.title, file, duration: (prepared && prepared.duration) || info.duration,
       width: v.width, height: v.height, hdr: v.hdr, codec: v.codec,
@@ -422,7 +453,17 @@ class Library extends EventEmitter {
   }
 
   readSub(file) {
-    const text = fs.readFileSync(file, 'utf8');
+    const bytes = fs.readFileSync(file);
+    let text;
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) text = new TextDecoder('utf-16le').decode(bytes);
+    else if (bytes[0] === 0xfe && bytes[1] === 0xff) text = new TextDecoder('utf-16be').decode(bytes);
+    else {
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch {
+        const japanese = /\.(?:jp|ja|jpn|japanese)\.(?:srt|vtt)$/i.test(file);
+        text = new TextDecoder(japanese ? 'shift_jis' : 'windows-1252').decode(bytes);
+      }
+    }
     return file.toLowerCase().endsWith('.srt') ? srtToVtt(text) : text;
   }
 
@@ -460,7 +501,7 @@ class Library extends EventEmitter {
     const info = item.info;
     const compress = !!opts.compress;
     const hls = opts.hls === true;
-    const mustEncode = info.plan.mode === 'transcode' || (hls && (!['h264', 'hevc'].includes(info.video.codec) || (info.video.dv && !this.tools.dovi)));
+    const mustEncode = !!(opts.compatible === true || info.plan.mode === 'transcode' || (hls && (!['h264', 'hevc'].includes(info.video.codec) || (info.video.codec === 'h264' && info.video.bitDepth > 8) || (info.video.dv && !this.tools.dovi))));
     const audio = info.audios.find(a => a.index === Number(opts.audioIndex)) || info.audios.find(a => a.index === info.defaultAudioIndex) || null;
     const audioMode = opts.audioMode === 'stereo' ? 'stereo' : 'surround';
     const textSubs = info.subs.filter(s => s.text);
@@ -480,13 +521,7 @@ class Library extends EventEmitter {
 
   pickEncoder(info, compress, software = false) {
     const all = this.tools.encoders || {};
-    const enc = software ? { hevc: all.hevcSoftware ? 'libx265' : null, h264: all.h264Software ? 'libx264' : null, hevc10: true } : all;
-    const v = info.video;
-    const wantHevc = compress ? (v.bitDepth > 8 || !!v.hdr || v.width > 1920 || v.codec === 'hevc') : false;
-    if (wantHevc && enc.hevc) return { enc: enc.hevc, hevc: true, tenBit: v.bitDepth > 8 && (enc.hevc10 !== false) };
-    if (enc.h264) return { enc: enc.h264, hevc: false, tenBit: false };
-    if (enc.hevc) return { enc: enc.hevc, hevc: true, tenBit: false };
-    return { enc: 'libx264', hevc: false, tenBit: false };
+    return { enc: !software && all.h264 ? all.h264 : 'libx264', hevc: false, tenBit: false };
   }
 
   videoEncodeArgs(info, compress, targetMbps, software = false) {
@@ -495,7 +530,13 @@ class Library extends EventEmitter {
     const T = targetMbps;
     const br = compress ? ['-b:v', `${T}M`, '-maxrate', `${Math.round(T * 1.6)}M`, '-bufsize', `${T * 2}M`] : null;
     const a = [];
-    if (v.interlaced) a.push('-vf', 'bwdif=mode=send_frame:deint=interlaced');
+    const filters = [];
+    if (v.interlaced) filters.push('bwdif=mode=send_frame:deint=interlaced');
+    if (['smpte2084', 'arib-std-b67'].includes(v.colorTransfer)) {
+      filters.push('zscale=t=linear:npl=100', 'format=gbrpf32le', 'tonemap=tonemap=hable:desat=0', 'zscale=p=bt709:t=bt709:m=bt709:r=tv');
+      a.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
+    }
+    if (filters.length) a.push('-vf', filters.join(','));
     const hw = !enc.startsWith('lib');
     if (enc.includes('nvenc')) {
       a.push('-c:v', enc, '-preset', 'p5', '-tune', 'hq', '-spatial-aq', '1');
@@ -514,7 +555,7 @@ class Library extends EventEmitter {
       a.push('-c:v', 'libx264', '-preset', 'veryfast', ...(br || ['-crf', '18']));
     }
     if (tenBit) a.push('-pix_fmt', hw ? 'p010le' : 'yuv420p10le', '-profile:v', 'main10');
-    else a.push('-pix_fmt', hw ? 'nv12' : 'yuv420p');
+    else a.push('-pix_fmt', hw ? 'nv12' : 'yuv420p', '-profile:v', 'high');
     if (hevc) a.push('-tag:v', 'hvc1');
     if (tenBit && v.hdr && v.colorTransfer) {
       a.push('-color_primaries', v.colorPrimaries || 'bt2020', '-color_trc', v.colorTransfer, '-colorspace', v.colorSpace || 'bt2020nc');
@@ -664,7 +705,8 @@ class Library extends EventEmitter {
 
       fs.rmSync(tmpHls, { recursive: true, force: true });
       fs.mkdirSync(tmpHls);
-      job.hls = { dir: `${item.id}.hls.part`, ready: false, complete: false, readyAt: null };
+      job.hls = { dir: `${item.id}.hls.part`, ready: false, complete: false, readyAt: null,
+        video: encodeVideo ? { ...info.video, codec: 'h264', bitDepth: 8, pixFmt: 'yuv420p', hdr: null, dv: null } : info.video };
       job.label = 'Creating the first streaming segments';
       job.percent = 0; job.eta = null;
       this.emit('update');
@@ -673,8 +715,14 @@ class Library extends EventEmitter {
         try {
           const playlist = fs.readFileSync(path.join(tmpHls, 'index.m3u8'), 'utf8');
           const segments = [...playlist.matchAll(/^\s*(seg-\d{5}\.m4s)\s*$/gm)].map(m => m[1]);
-          if (segments.length < 2 || !fs.existsSync(path.join(tmpHls, 'init.mp4'))
-            || !segments.slice(0, 2).every(name => fs.existsSync(path.join(tmpHls, name)))) return;
+          const readiness = hlsReadiness(playlist, duration, job.speed);
+          if (!segments.length || !fs.existsSync(path.join(tmpHls, 'init.mp4'))
+            || !segments.every(name => fs.existsSync(path.join(tmpHls, name)))) return;
+          if (!readiness.ready) {
+            const label = job.speed > 0 && job.speed < 1 ? 'Building playback buffer - conversion is slower than playback' : 'Building a stable playback buffer';
+            if (job.label !== label) { job.label = label; this.emit('update'); }
+            return;
+          }
           job.hls.ready = true;
           job.hls.readyAt = Date.now();
           job.label = 'Ready to watch - finishing the full movie in the background';
@@ -792,6 +840,8 @@ class Library extends EventEmitter {
       const stripped = !!(info.video.dv && (this.tools.dovi || encodeVideo));
       meta.dvStripped = stripped;
       meta.video = { ...info.video, dv: stripped ? null : info.video.dv, codec: videoCodecOut, bitDepth: encodeVideo && videoCodecOut === 'h264' ? 8 : info.video.bitDepth, hdr: (encodeVideo && videoCodecOut === 'h264') ? null : (stripped ? info.video.baseHdr : info.video.hdr) };
+      if (encodeVideo) Object.assign(meta.video, { profile: 'High', pixFmt: 'yuv420p', tag: 'avc1', baseHdr: null,
+        colorPrimaries: 'bt709', colorTransfer: 'bt709', colorSpace: 'bt709' });
       meta.encoder = encName;
       const ch = o.audio ? ((o.audioMode === 'stereo' || (o.audio.channels || 2) < 6) ? 2 : 6) : 0;
       meta.audioLabel = o.audio ? (copiesAudio ? audioLabel(o.audio) : `AAC ${ch >= 6 ? '5.1' : 'stereo'} (from ${audioLabel(o.audio)})`) : 'no audio';
@@ -875,4 +925,4 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 
-module.exports = { Library, analyze, computePlan, cleanTitle, audioLabel, buildHlsArgs };
+module.exports = { Library, analyze, computePlan, cleanTitle, audioLabel, buildHlsArgs, hlsReadiness };

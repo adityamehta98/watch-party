@@ -134,7 +134,8 @@ extractPcm.running = new Set();
 function sttError(status, headers) {
   const error = new Error(`transcription failed (${status})`);
   error.status = status;
-  error.retryAfter = Number(headers?.get?.('retry-after')) || 0;
+  const retry = headers?.get?.('retry-after') || '';
+  error.retryAfter = /^\d+$/.test(retry) ? Number(retry) : Math.max(0, (Date.parse(retry) - Date.now()) / 1000) || 0;
   return error;
 }
 const withTimeout = (signal, ms = 45000) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
@@ -315,6 +316,7 @@ class LiveCaptioner {
       if (!pcm.length || loudest < SILENCE_RMS) { this.done.add(index); return; }
       const segments = await this.transcribe(wavFromPcm(pcm));
       if (!alive()) return;
+      this.rateLimitCount = 0;
       this.done.add(index);
       if (this.reason && this.reason !== 'unsupported') this.setReason('');
       this.addCues(segmentsToCues(segments, start, this.windowSeconds));
@@ -327,7 +329,8 @@ class LiveCaptioner {
         return this.stop();
       }
       if (error.status === 429) {
-        this.backoffUntil = Date.now() + Math.max(15, error.retryAfter || 0) * 1000;
+        this.rateLimitCount = Math.min(5, (this.rateLimitCount || 0) + 1);
+        this.backoffUntil = Date.now() + Math.max(15 * 2 ** (this.rateLimitCount - 1), error.retryAfter || 0) * 1000;
         return this.setReason('rate-limited');
       }
       const failures = (this.failures.get(index) || 0) + 1;
@@ -371,4 +374,4 @@ class LiveCaptioner {
   }
 }
 
-module.exports = { LiveCaptioner, resolveProvider, PROVIDERS, segmentsToCues, cuesToVtt, vttTime, wavFromPcm, rmsPerSecond, extractPcm, transcribeOpenai, transcribeHf, makeTranscriber, WINDOW_SECONDS };
+module.exports = { LiveCaptioner, resolveProvider, segmentsToCues, cuesToVtt, wavFromPcm, extractPcm, transcribeHf, makeTranscriber };

@@ -5,20 +5,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
 const vm = require('node:vm');
+const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const WebSocket = require('ws');
 const { PlayerLifecycle } = require('../server/lifecycle');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test('private windows do not expire on inactivity, and reloads cancel a pending close', () => {
+test('connected private windows survive inactivity, and reloads cancel a pending close', () => {
   let now = 0;
   const lifecycle = new PlayerLifecycle({ now: () => now, closeGraceMs: 100 });
   const window = (id, action, sequence) => lifecycle.window({ id, action, sequence });
   window('firstwindow1', 'open', 1);
   now = 24 * 3600e3;
-  assert.equal(lifecycle.playerClosed(), false);
+  assert.equal(lifecycle.playerClosed({ hostWindowIds: ['firstwindow1'] }), false);
   window('firstwindow1', 'close', 3);
   window('firstwindow1', 'open', 2); // late heartbeat cannot undo close
   now += 50;
@@ -30,7 +32,24 @@ test('private windows do not expire on inactivity, and reloads cancel a pending 
   assert.equal(lifecycle.playerClosed(), true);
 });
 
-test('all private windows must close; an inactive open window never expires', () => {
+test('a throttled player gets a full reconnect window after losing its live socket', () => {
+  let now = 0;
+  const lifecycle = new PlayerLifecycle({ now: () => now });
+  lifecycle.window({ id: 'firstwindow1', action: 'open', sequence: 1 });
+  now = 600000;
+  assert.equal(lifecycle.playerClosed({ hostWindowIds: ['firstwindow1'] }), false);
+  now += 500;
+  assert.equal(lifecycle.playerClosed(), false);
+  now += 16000;
+  assert.equal(lifecycle.playerClosed(), false, 'the background retry may be deferred until the next minute');
+  now += 43000;
+  assert.equal(lifecycle.playerClosed({ hostWindowIds: ['firstwindow1'] }), false);
+  lifecycle.window({ id: 'firstwindow1', action: 'close', sequence: 2 });
+  now += 15001;
+  assert.equal(lifecycle.playerClosed(), true, 'explicit close still uses the short grace period');
+});
+
+test('all private windows must close; a connected background window stays alive', () => {
   let now = 0;
   const lifecycle = new PlayerLifecycle({ now: () => now, closeGraceMs: 10 });
   lifecycle.window({ id: 'firstwindow1', action: 'open', sequence: 1 });
@@ -41,28 +60,67 @@ test('all private windows must close; an inactive open window never expires', ()
   lifecycle.window({ id: 'otherwindow1', action: 'activity', sequence: 2 });
   assert.equal(lifecycle.window({ id: '../invalid', action: 'close', sequence: 1 }), false);
   now += 24 * 3600e3;
+  assert.equal(lifecycle.playerClosed({ hostWindowIds: ['otherwindow1'] }), false);
+});
+
+test('a long-running player can still open a window after reaching the tracking limit', () => {
+  let now = 0;
+  const lifecycle = new PlayerLifecycle({ now: () => now, closeGraceMs: 10 });
+  for (let i = 0; i < 1000; i++) {
+    const id = 'window' + String(i).padStart(6, '0');
+    lifecycle.window({ id, action: 'open', sequence: 1 });
+    lifecycle.window({ id, action: 'close', sequence: 3 });
+    now++;
+  }
+  assert.equal(lifecycle.window({ id: 'newwindow001', action: 'open', sequence: 1 }), true);
+  assert.equal(lifecycle.windows.size, 1000);
+  assert.equal(lifecycle.windows.has('window000000'), false);
+  assert.equal(lifecycle.window({ id: 'window000999', action: 'open', sequence: 2 }), true);
+  assert.equal(lifecycle.windows.get('window000999').open, false, 'preserve recent close records for delayed heartbeats');
+  now += 11;
   assert.equal(lifecycle.playerClosed(), false);
 });
 
-test('browser window tracking survives backgrounding, reports departure with keepalive, and resumes from cache', async () => {
+test('expired window leases release space even if no close event was delivered', () => {
+  let now = 0;
+  const lifecycle = new PlayerLifecycle({ now: () => now, presenceMs: 100, closeGraceMs: 10 });
+  for (let i = 0; i < 1000; i++) {
+    lifecycle.window({ id: 'window' + String(i).padStart(6, '0'), action: 'open', sequence: 1 });
+  }
+  assert.equal(lifecycle.window({ id: 'newwindow001', action: 'open', sequence: 1 }), false);
+  now = 50;
+  lifecycle.playerClosed({ hostWindowIds: ['window000000'] });
+  now = 110;
+  assert.equal(lifecycle.window({ id: 'newwindow001', action: 'open', sequence: 1 }), true);
+  assert.equal(lifecycle.windows.size, 1000);
+  assert.equal(lifecycle.windows.has('window000000'), true, 'a current window lease is never evicted');
+  assert.equal(lifecycle.windows.has('window000001'), false);
+});
+
+test('browser window tracking survives backgrounding, closes cached departures, and resumes', async () => {
   const calls = [], listeners = {}, timers = new Map(), events = {};
+  const doc = { visibilityState: 'hidden', addEventListener: (name, fn) => { events[name] = fn; } };
   const context = vm.createContext({ window: {}, document: {}, fetch() {}, setInterval, clearInterval, Date });
   const source = fs.readFileSync(path.join(__dirname, '../public/js/player-window.js'), 'utf8');
   vm.runInContext(source.replace('export function', 'function'), context);
   context.trackPlayerWindow('host-key', {
     id: 'firstwindow1', target: { addEventListener: (name, fn) => { listeners[name] = fn; } },
-    doc: { addEventListener: (name, fn) => { events[name] = fn; } },
+    doc,
     request: async (url, options) => { calls.push({ url, options, body: JSON.parse(options.body) }); },
     every: fn => { timers.set(1, fn); return 1; }, cancel: id => timers.delete(id),
   });
   assert.equal(calls[0].body.action, 'open');
   timers.get(1)(); // background heartbeat is presence, not activity
   assert.equal(calls.at(-1).body.action, 'open');
-  assert.equal(events.visibilitychange, undefined);
+  events.visibilitychange();
+  assert.equal(calls.length, 2, 'backgrounding is not a departure');
   events.keydown();
   assert.equal(calls.at(-1).body.action, 'activity');
   listeners.pagehide({ persisted: true });
-  assert.equal(calls.at(-1).body.action, 'activity');
+  assert.equal(calls.at(-1).body.action, 'close');
+  assert.equal(timers.size, 0);
+  listeners.pageshow();
+  assert.equal(calls.at(-1).body.action, 'open');
   listeners.pagehide({ persisted: false });
   assert.equal(calls.at(-1).body.action, 'close');
   assert.equal(calls.at(-1).options.keepalive, true);
@@ -70,10 +128,14 @@ test('browser window tracking survives backgrounding, reports departure with kee
   assert.equal(timers.size, 0);
   listeners.pageshow();
   assert.equal(calls.at(-1).body.action, 'open');
+  doc.visibilityState = 'visible';
+  events.visibilitychange();
+  assert.equal(calls.at(-1).body.action, 'open');
   assert.ok(calls.every((call, index) => call.body.sequence === index + 1));
 });
 
-async function fixture(t, { idleMs = 60000, setupDelay = 0, alreadyOnline = false } = {}) {
+async function fixture(t, { idleMs = 60000, setupDelay = 0, alreadyOnline = false,
+  presenceMs = 60000, shutdownMs = 5000, stuckStop = false, checkGuard = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-party-lifecycle-'));
   const probe = net.createServer();
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -94,10 +156,7 @@ async function fixture(t, { idleMs = 60000, setupDelay = 0, alreadyOnline = fals
     } });
     const { PortMapper } = require(path.join(server, 'upnp'));
     PortMapper.prototype.start = async function () { log('router:start'); this.set({ status: 'mapped' }); };
-    PortMapper.prototype.stop = async function () { log('router:stop'); };
-    const { TurnServer } = require(path.join(server, 'turn'));
-    TurnServer.prototype.start = async function () { log('relay:start'); };
-    TurnServer.prototype.stop = function () { log('relay:stop'); };
+    PortMapper.prototype.stop = async function () { log('router:stop'); ${stuckStop ? 'await new Promise(() => {});' : ''} };
     const { Tailscale } = require(path.join(server, 'tailscale'));
     Object.defineProperty(Tailscale.prototype, 'present', { get: () => true });
     Tailscale.prototype.refresh = async function () { log('tailscale:refresh'); ${alreadyOnline ? 'this.online = true;' : ''} };
@@ -117,7 +176,9 @@ async function fixture(t, { idleMs = 60000, setupDelay = 0, alreadyOnline = fals
     require(path.join(server, 'index.js'));
   `;
   const child = spawn(process.execPath, ['-e', script, root, path.resolve(__dirname, '../server')], {
-    env: { ...process.env, WP_TEST_REMOTE_HOST: 'guest.test', WP_SERVER_IDLE_MS: String(idleMs), WP_STOP_AFTER_MS: '100' },
+    env: { ...process.env, WP_TEST_REMOTE_HOST: 'guest.test', WP_SERVER_IDLE_MS: String(idleMs), WP_STOP_AFTER_MS: '100',
+      WP_WINDOW_PRESENCE_MS: String(presenceMs), WP_SHUTDOWN_TIMEOUT_MS: String(shutdownMs),
+      ...(checkGuard ? { WP_TEST_NO_EXEMPT: '1' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   let output = '';
@@ -128,8 +189,8 @@ async function fixture(t, { idleMs = 60000, setupDelay = 0, alreadyOnline = fals
     if (child.exitCode === null) { child.kill(); await exited; }
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const request = (url, { body, guest = false, cookie = '', key = 'testhostsecret' } = {}) => new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: url, method: body ? 'POST' : 'GET', headers: {
+  const request = (url, { body, guest = false, cookie = '', key = 'testhostsecret', tls = false } = {}) => new Promise((resolve, reject) => {
+    const req = (tls ? https : http).request({ host: '127.0.0.1', port, path: url, rejectUnauthorized: !tls, method: body ? 'POST' : 'GET', headers: {
       Host: guest ? 'guest.test' : `127.0.0.1:${port}`, 'X-Admin-Key': key, 'Content-Type': 'application/json', Cookie: cookie,
     } }, res => {
       let text = ''; res.on('data', data => { text += data; });
@@ -195,7 +256,7 @@ test('private startup, manual sharing, guest disconnection, restart, and explici
   assert.equal((await f.request('/join/testguestsecret1234', { guest: true })).code, 404);
   assert.equal((await f.request('/api/server/start', { body: {}, key: 'wrong-key' })).code, 404);
   assert.equal((await f.request('/api/server/start', { body: {}, guest: true })).code, 404);
-  assert.equal((await f.request('/api/settings', { body: { publicLink: true, cloudflareTurn: null } })).code, 200);
+  assert.equal((await f.request('/api/settings', { body: { publicLink: true } })).code, 200);
   assert.equal(f.networkLog(), ''); // saved settings cannot silently start networking
   const host = new WebSocket(`ws://127.0.0.1:${f.port}/ws?k=testhostsecret`);
   await new Promise(resolve => host.once('open', resolve));
@@ -215,9 +276,11 @@ test('private startup, manual sharing, guest disconnection, restart, and explici
   const welcome = new Promise(resolve => guest.on('message', data => { if (JSON.parse(data).type === 'welcome') resolve(); }));
   guest.send(JSON.stringify({ type: 'hello', clientId: 'testguest1' }));
   await welcome;
-  const disconnected = new Promise(resolve => guest.once('close', resolve));
+  const disconnected = once(guest, 'close');
   await f.request('/api/server/stop', { body: {} });
-  await disconnected;
+  const [closeCode, closeReason] = await disconnected;
+  assert.equal(closeCode, 4010);
+  assert.equal(closeReason.toString(), 'server-stopped');
   await f.until(async () => (await f.request('/api/info')).data.server.status === 'stopped');
   assert.match(f.networkLog(), /tailscale:down/);
   assert.match(f.networkLog(), /funnel:false/);
@@ -231,6 +294,71 @@ test('private startup, manual sharing, guest disconnection, restart, and explici
   await f.window('close', 2);
   await f.until(() => f.child.exitCode !== null);
   assert.equal(await f.exited, 0);
+});
+
+test('HTTPS guests get an intentional close and can reuse the invite after sharing restarts', { timeout: 20000 }, async t => {
+  const f = await fixture(t, { checkGuard: true });
+  await f.request('/api/server/start', { body: {} });
+  await f.until(async () => (await f.request('/api/info')).data.server.status === 'running');
+  const joinPath = '/join/testguestsecret1234';
+  const join = await f.request(joinPath, { guest: true, tls: true });
+  assert.equal(join.code, 200);
+  const cookie = join.headers['set-cookie'].map(value => value.split(';')[0]).join('; ');
+  const connect = (options = {}) => new WebSocket(`wss://127.0.0.1:${f.port}/ws?k=testguestsecret1234`, {
+    rejectUnauthorized: false, headers: { Host: 'guest.test', Cookie: cookie, Origin: 'https://guest.test', ...options },
+  });
+  const guest = connect(), waiting = connect();
+  t.after(() => { guest.terminate(); waiting.terminate(); });
+  await Promise.all([once(guest, 'open'), once(waiting, 'open')]);
+  const welcome = once(guest, 'message');
+  guest.send(JSON.stringify({ type: 'hello', clientId: 'tls-guest' }));
+  assert.equal(JSON.parse((await welcome)[0]).type, 'welcome');
+  const closing = [guest, waiting].map(ws => once(ws, 'close'));
+  await f.request('/api/server/stop', { body: {} });
+  for (const [code, reason] of await Promise.all(closing)) {
+    assert.equal(code, 4010);
+    assert.equal(reason.toString(), 'server-stopped');
+  }
+  await f.until(async () => (await f.request('/api/info')).data.server.status === 'stopped');
+  for (let attempt = 0; attempt < 12; attempt++) {
+    assert.equal((await f.request(joinPath, { guest: true, tls: true })).code, 404);
+    assert.equal((await once(connect(), 'close'))[0], 4010);
+  }
+  assert.deepEqual((await f.request('/api/info')).data.blocked, []);
+  for (const invalid of [{ Cookie: '' }, { Origin: 'https://somewhere-else.test' }]) {
+    await assert.rejects(once(connect(invalid), 'open'));
+  }
+  await f.request('/api/server/start', { body: {} });
+  await f.until(async () => (await f.request('/api/info')).data.server.status === 'running');
+  const reopened = connect();
+  t.after(() => reopened.terminate());
+  await once(reopened, 'open');
+  const reopenedWelcome = once(reopened, 'message');
+  reopened.send(JSON.stringify({ type: 'hello', clientId: 'tls-guest' }));
+  assert.equal(JSON.parse((await reopenedWelcome)[0]).type, 'welcome');
+});
+
+test('a stopped room does not schedule reconnects, while a connection loss still retries', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../public/js/net.js'), 'utf8');
+  const timers = new Map(), sockets = [];
+  let timer = 0;
+  const context = vm.createContext({
+    WebSocket: class { constructor() { sockets.push(this); } },
+    location: { protocol: 'https:', host: 'guest.test' }, clearInterval() {}, clearTimeout(id) { timers.delete(id); },
+    setTimeout(fn) { timers.set(++timer, fn); return timer; },
+  });
+  const Connection = vm.runInContext(source.replace('export class Connection', 'class Connection') + '\nConnection', context);
+  const conn = new Connection('test-room', () => ({}));
+  const fatal = [];
+  conn.on('fatal', code => fatal.push(code));
+  conn.connect();
+  sockets[0].onclose({ code: 1006 });
+  assert.equal(timers.size, 1);
+  const [[id, retry]] = timers;
+  timers.delete(id); retry();
+  sockets[1].onclose({ code: 4010 });
+  assert.deepEqual(fatal, [4010]);
+  assert.equal(timers.size, 0);
 });
 
 test('solo and idle group sharing stay online until an explicit Stop server', { timeout: 15000 }, async t => {
@@ -254,16 +382,99 @@ test('solo and idle group sharing stay online until an explicit Stop server', { 
   assert.match(f.networkLog(), /tailscale:down/);
 });
 
-test('the lifecycle has no inactivity deadline, even after a day without activity', () => {
+test('heartbeats keep an idle window alive, and lost close messages expire after a grace period', () => {
   let now = 0;
-  const lifecycle = new PlayerLifecycle({ now: () => now });
+  const lifecycle = new PlayerLifecycle({ now: () => now, presenceMs: 1000, closeGraceMs: 100 });
   lifecycle.window({ id: 'firstwindow1', action: 'open', sequence: 1 });
-  now += 24 * 3600e3;
+  now = 900;
+  lifecycle.window({ id: 'firstwindow1', action: 'open', sequence: 2 });
+  now = 1800;
   assert.equal(lifecycle.playerClosed(), false);
-  assert.equal('idleMs' in lifecycle, false);
-  lifecycle.window({ id: 'firstwindow1', action: 'close', sequence: 2 });
-  now += lifecycle.closeGraceMs;
+  now = 1900;
+  assert.equal(lifecycle.playerClosed(), false);
+  now = 1999;
+  assert.equal(lifecycle.playerClosed(), false);
+  now = 2000;
   assert.equal(lifecycle.playerClosed(), true);
+});
+
+test('a fresh window cancels stale-window shutdown and stale registrations cannot prevent exit', () => {
+  let now = 0;
+  const lifecycle = new PlayerLifecycle({ now: () => now, presenceMs: 1000, closeGraceMs: 100 });
+  lifecycle.window({ id: 'firstwindow1', action: 'open', sequence: 1 });
+  now = 2000;
+  assert.equal(lifecycle.playerClosed(), false);
+  lifecycle.window({ id: 'otherwindow1', action: 'open', sequence: 1 });
+  now += 100;
+  assert.equal(lifecycle.playerClosed(), false);
+  lifecycle.window({ id: 'otherwindow1', action: 'close', sequence: 2 });
+  assert.equal(lifecycle.playerClosed(), false);
+  now += 100;
+  assert.equal(lifecycle.playerClosed(), true);
+});
+
+test('a theater socket keeps the player alive when the new window POST is lost', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  await f.window('open', 1);
+  const host = await f.connect('host', { windowId: 'theaterwindow1' });
+  await f.window('close', 2);
+  await delay(1500);
+  assert.equal(f.child.exitCode, null);
+  assert.equal(host.readyState, WebSocket.OPEN);
+  await f.request('/api/player/window', { body: { id: 'theaterwindow1', action: 'close', sequence: 2 } });
+  await f.until(() => f.child.exitCode !== null);
+  assert.equal(await f.exited, 0);
+});
+
+test('a full extension history sync keeps the host socket open and imports all entries', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const host = await f.connect('host');
+  const source = fs.readFileSync(path.join(__dirname, '../public/js/net.js'), 'utf8');
+  const { Connection } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const connection = new Connection('testhostsecret');
+  connection.ws = host;
+  const entries = Array.from({ length: 500 }, (_, i) => ({
+    service: 'hulu', url: 'https://www.hulu.com/watch/' + (100000 + i),
+    title: '映画'.repeat(60), position: 20, duration: 1200, lastWatched: Date.now() - i,
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(entries)) > 64 * 1024);
+  let imported = 0, pong = false;
+  host.on('message', data => {
+    const message = JSON.parse(data);
+    if (message.type === 'playback-history') imported = message.entries.length;
+    if (message.type === 'pong') pong = true;
+  });
+  connection.importPlayback(entries);
+  await f.until(() => imported === entries.length);
+  connection.send({ type: 'ping', t0: 123 });
+  await f.until(() => pong);
+  assert.equal(host.readyState, WebSocket.OPEN);
+});
+
+test('a browser crash without a close request terminates the process even with guests connected', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { presenceMs: 500 });
+  await f.window('open', 1);
+  const host = await f.connect('host');
+  await f.request('/api/server/start', { body: {} });
+  await f.until(async () => (await f.request('/api/info')).data.server.status === 'running');
+  await f.connect('guest');
+  await delay(1300);
+  assert.equal(f.child.exitCode, null, 'live host socket protects a throttled background window');
+  host.terminate(); // no pagehide POST, as with a browser crash
+  await f.until(() => f.child.exitCode !== null);
+  assert.equal(await f.exited, 0);
+  assert.match(f.networkLog(), /router:stop/);
+});
+
+test('closing the player forces process exit even when network cleanup hangs', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { stuckStop: true, shutdownMs: 300 });
+  await f.window('open', 1);
+  await f.request('/api/server/start', { body: {} });
+  await f.until(async () => (await f.request('/api/info')).data.server.status === 'running');
+  await f.window('close', 2);
+  await f.until(() => f.child.exitCode !== null);
+  assert.equal(await f.exited, 0);
+  assert.match(f.networkLog(), /router:stop/);
 });
 
 for (const kind of ['cam', 'mic']) test(`turning ${kind} off does not stop sharing`, { timeout: 15000 }, async t => {

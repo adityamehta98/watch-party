@@ -22,7 +22,6 @@ const { AnimeHistory } = require('./anime-history');
 const { serveFile, authorizeHlsPlaylist } = require('./media');
 const { Tunnel } = require('./tunnel');
 const { PortMapper, localIPv4s, isPrivate } = require('./upnp');
-const { TurnServer } = require('./turn');
 const cert = require('./cert');
 const crypto = require('crypto');
 const { Guard, norm } = require('./guard');
@@ -81,23 +80,21 @@ function notify(text) {
 }
 
 const DEFAULT_CONFIG = {
-  port: 8765,               // one port for everything: TCP for the page + movie, UDP for webcams
+  port: 8765,               // one TCP port for pages, media, and the room WebSocket
+  hostBrowser: 'default',   // 'chrome' opens the Windows host page directly in Chrome
   bind: '0.0.0.0',
   folders: [],
   cacheDir: 'cache',
   linkMode: 'secure',       // "secure" = https link, webcams work, guests click past a one-time warning
                             // "plain"  = http link, no warning, no webcams
-  upnp: true,               // ask the router to open the port automatically
+  upnp: false,              // ask the router to open the port only when enabled in Settings
+  upnpInterface: '',
   publicHost: '',           // your public IP / hostname if you forward the port yourself
   publicUrl: '',            // full override, e.g. your own domain
   tunnel: 'none',           // "cloudflare" only if you put cloudflared.exe in bin (last resort)
   uploadMbps: 0,
   maxChunkMB: 32,
-  extraIceServers: [],      // optional extra STUN/TURN servers for webcams
   publicLink: false,        // Tailscale Funnel: a link that works for anyone (no Tailscale needed), TCP only
-  webcamMode: 'auto',       // "relay": webcams only through this PC's own relay (nobody sees anyone's address)
-
-  cloudflareTurn: null,     // optional { keyId, token } from Cloudflare Realtime TURN: a relay for when direct webcams can't connect
   keepPrepared: false,      // false: prepared copies of movies are deleted when Watch Party stops (they're big)
   giphyKey: '',             // Public browser API key; editable only by the host
   tmdbToken: '',            // TMDB API Read Access Token; never sent to guests
@@ -136,6 +133,7 @@ const flag = n => argv.includes(n);
 const opt = n => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
 const override = (k, v) => { if (!(k in cliOriginal)) cliOriginal[k] = config[k]; config[k] = v; };
 if (opt('--port')) override('port', Number(opt('--port')));
+if (flag('--chrome')) override('hostBrowser', 'chrome');
 if (flag('--no-upnp')) override('upnp', false);
 if (opt('--public-host')) override('publicHost', opt('--public-host'));
 if (opt('--public-url')) override('publicUrl', opt('--public-url'));
@@ -179,15 +177,13 @@ room.highlights = new Highlights({ ffmpeg: bins.ffmpeg, room, captioner: room.li
   dir: path.join(ROOT, config.cacheDir || 'cache', 'highlights'), encoders: () => toolState.encoders });
 const tunnel = config.tunnel === 'cloudflare' ? new Tunnel(bins.cloudflared, config.port) : null;
 const mapper = new PortMapper();
-const turnCreds = { username: 'watchparty', password: randKey(18) };
-const turn = new TurnServer({ port: config.port, ...turnCreds, localIps: localIPv4s().map(i => i.address) });
 const guard = new Guard({ log: m => console.log(m) });
 const ts = new Tailscale({ port: config.port, cacheDir: path.join(ROOT, config.cacheDir || 'cache'), log: m => console.log(m) });
 const healthToken = randKey(24);
-let turnOk = false;
 let reachable = 'unknown';
 const lifecycle = new PlayerLifecycle({
   closeGraceMs: Number(process.env.WP_STOP_AFTER_MS) || 15000,
+  presenceMs: Number(process.env.WP_WINDOW_PRESENCE_MS) || 60000,
 });
 let serverStatus = 'stopped', serverError = null, networkTask = null, stopTask = null;
 let tailscaleStarted = false;
@@ -202,7 +198,6 @@ library.on('update', () => {
 library.on('progress', p => room.broadcast({ type: 'job', ...p }));
 
 const tcpMapping = () => mapper.state.mappings.find(m => m.protocol === 'TCP');
-const udpMapping = () => mapper.state.mappings.find(m => m.protocol === 'UDP');
 
 function publicHost() {
   if (config.publicHost) return config.publicHost.trim();
@@ -252,60 +247,31 @@ function isLocalHostHeader(host) {
   return h.toLowerCase() === 'localhost' || (net.isIPv4(h) && h.startsWith('127.')) || h === '::1';
 }
 
-const PUBLIC_STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
-const directCams = () => config.webcamMode === 'direct' || (config.webcamMode !== 'relay' && !!funnelBase());
-let cfTurn = { servers: null, at: 0, error: null };
-async function refreshCloudflareTurn() {
-  const c = config.cloudflareTurn;
-  if (!c || !c.keyId || !c.token) { cfTurn = { servers: null, at: 0, error: null }; return; }
-  try {
-    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(c.keyId)}/credentials/generate-ice-servers`, {
-      method: 'POST', headers: { Authorization: `Bearer ${c.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 86400 }),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!r.ok) throw new Error(`Cloudflare said ${r.status}${r.status === 401 || r.status === 403 ? ' (check the key ID and token)' : ''}`);
-    const j = await r.json();
-    const list = [].concat(j.iceServers || []).map(sv => ({ ...sv, urls: [].concat(sv.urls || []).filter(u => !/:53(\?|$)/.test(u)) })).filter(sv => sv.urls.length);
-    cfTurn = { servers: list, at: Date.now(), error: null };
-  } catch (e) { cfTurn = { servers: null, at: Date.now(), error: e.message }; }
-}
-setInterval(() => { if (networkActive() && config.cloudflareTurn) runNetworkJob(() => refreshCloudflareTurn().then(() => room.updateIce())); }, 12 * 3600 * 1000);
-function iceServersFor(reqInfo) {
-  if (!networkActive()) return [];
-  const out = [];
-  const direct = directCams();
-  if (turnOk && !reqInfo.funnel) {
-    const local = isLocalHostHeader(reqInfo.host);
-    const host = local ? '127.0.0.1' : String(reqInfo.host || '').replace(/:\d+$/, '');
-    const port = local || !udpMapping() || config.publicHost ? config.port : udpMapping().external;
-    if (host && net.isIP(host.replace(/^\[|\]$/g, '')) !== 6) out.push({ urls: [`turn:${host}:${port}?transport=udp`], username: turnCreds.username, credential: turnCreds.password });
-  }
-  if (direct) out.push(...PUBLIC_STUN);
-  if (direct && cfTurn.servers) out.push(...cfTurn.servers);
-  return out.concat(config.extraIceServers || []);
-}
-
+let inviteQr = null;
 async function info() {
   const url = joinUrl();
-  let qr = null;
-  if (url) qr = await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#000000', light: '#ffffff' } });
+  if (!url) inviteQr = null;
+  else if (inviteQr?.url !== url) {
+    inviteQr = { url, svg: QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#000000', light: '#ffffff' } }) };
+  }
+  const qr = url ? await inviteQr.svg : null;
   return {
     server: serverInfo(),
     joinUrl: url, lanJoinUrl: lanJoinUrl(), qr,
     linkMode: config.linkMode,
     network: {
-      ...mapper.state, upnpEnabled: config.upnp, reachable, publicHost: config.publicHost, port: config.port,
+      ...mapper.state, upnpEnabled: config.upnp, upnpInterface: config.upnpInterface, interfaces: localIPv4s(), reachable, publicHost: config.publicHost, port: config.port,
       tailscale: networkActive() && (tailscaleIp() || ts.present) ? { ip: tailscaleIp(), name: ts.name, url: tailscaleIp() ? `${tailscaleBase()}/join/${room.roomKey}` : null, inUse: !!tailscaleIp() && (joinUrl() || '').startsWith(tailscaleBase()),
         trusted: !!ts.cert, certError: ts.certError, app: ts.present, appPath: ts.bin, online: ts.online, statusError: ts.upError || ts.statusError, loginUrl: ts.loginUrl || null, searchNotes: ts.searchNotes,
         funnel: { wanted: !!config.publicLink, on: !!ts.funnel.on, url: ts.funnel.url, error: ts.funnel.error, enableLink: ts.funnel.enableLink || null, busy: !!ts.funnel.busy, inUse: !!funnelBase() } } : null,
-      tcpExternal: tcpMapping() ? tcpMapping().external : null, udpExternal: udpMapping() ? udpMapping().external : null,
-      webcamRelay: turnOk,
-      webcams: { mode: config.webcamMode || 'auto', direct: directCams(), cloudflare: config.cloudflareTurn ? { keyId: config.cloudflareTurn.keyId, ok: !!cfTurn.servers, error: cfTurn.error } : null },
+      tcpExternal: tcpMapping() ? tcpMapping().external : null,
+      webcamRelay: networkActive(),
+      webcams: { transport: 'websocket-webm-v1' },
     },
     tunnel: tunnel ? { status: tunnel.status, url: tunnel.url, lastLog: tunnel.lastLog } : null,
     tools: { ffmpeg: !!bins.ffmpeg, ffprobe: !!bins.ffprobe },
     encoders: toolState.encoders,
-    encoderLabel: toolState.encoders ? tools.encoderLabel(toolState.encoders.hevc || toolState.encoders.h264) : null,
+    encoderLabel: toolState.encoders ? tools.encoderLabel(toolState.encoders.h264) : null,
     uploadMbps: config.uploadMbps || 0,
     settings: room.publicSettings(true),
     blocked: guard.list(),
@@ -370,17 +336,13 @@ async function setupTailscale() {
   if (config.publicLink && !ts.funnel.on) await ts.setFunnel(true);
   if (!networkActive()) return;
   room.broadcastHosts({ type: 'network' });
-  room.updateIce();
   printInvite();
 }
 async function startNetwork() {
-  if (config.cloudflareTurn) runNetworkJob(() => refreshCloudflareTurn().then(() => room.updateIce()));
   printInvite();
   if (!config.upnp) { mapper.set({ status: 'off' }); printInvite(); return; }
-  await mapper.start([{ port: config.port, protocol: 'TCP' }, { port: config.port, protocol: 'UDP' }]);
+  await mapper.start([{ port: config.port, protocol: 'TCP' }], config.upnpInterface);
   if (!networkActive()) return;
-  const ext = mapper.state.externalIp;
-  if (ext && (!isPrivate(ext) || process.env.WP_TEST_PRIVATE_OK)) turn.setExternalIp(ext);
   room.broadcastHosts({ type: 'network' });
   await checkReachable();
   printInvite();
@@ -392,7 +354,6 @@ function startSharing() {
   serverStatus = 'starting'; serverError = null;
   room.broadcastHosts({ type: 'network' });
   networkTask = (async () => {
-    try { await turn.start(); turnOk = true; } catch (e) { console.log('  ! Webcam relay:', e.message); }
     if (!networkActive()) return;
     if (tunnel) { tunnel.stopped = false; tunnel.start(); }
     const setup = await Promise.allSettled([startNetwork(), setupTailscale()]);
@@ -400,7 +361,6 @@ function startSharing() {
     if (failure) throw failure.reason;
     if (!networkActive()) return;
     serverStatus = 'running';
-    room.updateIce();
     // Retry offline Tailscale or a pending Funnel authorization only while sharing.
     networkEvery(async () => {
       if (!ts.online || (config.publicLink && !ts.funnel.on && !ts.funnel.busy)) await setupTailscale();
@@ -421,7 +381,8 @@ function stopSharing() {
   for (const timer of networkTimers) clearInterval(timer);
   networkTimers.clear();
   // Close guest sockets and in-flight remote media immediately, keeping the host player.
-  for (const c of [...room.clients.values()]) if (c.role !== 'host') { room.leave(c, true); c.ws.close(4010, 'server-stopped'); }
+  for (const c of [...room.clients.values()]) if (c.role !== 'host') room.leave(c, true);
+  for (const ws of guestSockets) ws.close(4010, 'server-stopped');
   for (const [socket, local] of activeSockets) if (!local) socket.destroy();
   room.broadcastPeople(true);
   room.broadcastHosts({ type: 'network' });
@@ -429,7 +390,6 @@ function stopSharing() {
     await networkTask;
     await Promise.all([...networkJobs]);
     if (tunnel) tunnel.stop();
-    turn.stop(); turnOk = false;
     await Promise.all([
       mapper.stop(),
       (async () => {
@@ -440,7 +400,6 @@ function stopSharing() {
     tailscaleStarted = false;
     mapper.set({ status: 'off', externalIp: null, localIp: null, mappings: [], error: null });
     reachable = 'unknown'; lastPrinted = null;
-    room.updateIce();
   })().catch(e => { serverError = e.message; }).finally(() => {
     serverStatus = 'stopped'; stopTask = null;
     room.broadcastHosts({ type: 'network' });
@@ -487,9 +446,9 @@ const effectiveHost = req => String((viaFunnel(req) && req.headers['x-forwarded-
 
 // Answer anything unexpected with a bare 404 so the app doesn't reveal itself, and count it.
 const PUBLIC_ASSETS = new Set(['/favicon.svg', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png', '/favicon.ico']);
-function notFound(req, res, why) {
+function notFound(req, res, why, { countStrike = true } = {}) {
   // someone already in the room (same address) is a guest whose phone asked for something stale, not a guesser
-  if (!isLocal(req) && !room.hasAdmittedIp(clientIp(req))) guard.strike(clientIp(req), why);
+  if (countStrike && !isLocal(req) && !room.hasAdmittedIp(clientIp(req))) guard.strike(clientIp(req), why);
   res.writeHead(404, { 'Content-Type': 'text/plain', 'Connection': 'close' });
   res.end('Not found');
 }
@@ -508,7 +467,9 @@ function securityHeaders(req, res) {
   res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com; worker-src 'self' blob:; frame-src https://www.youtube.com https://www.youtube-nocookie.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ${artworkSources} https://s4.anilist.co https://fonts.gstatic.com https://media.giphy.com https://media0.giphy.com https://media1.giphy.com https://media2.giphy.com https://media3.giphy.com https://media4.giphy.com https://i.giphy.com; media-src 'self' blob:; connect-src 'self' wss://${host} ws://${host} https://api.giphy.com https://www.youtube.com; frame-ancestors ${theater ? 'chrome-extension:' : "'none'"}; base-uri 'none'; form-action 'self'; object-src 'none'`);
   if (!theater) res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'no-referrer');
+  // YouTube requires the embedding origin. This excludes paths and room keys
+  // from cross-origin requests and still suppresses HTTPS-to-HTTP referrers.
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), display-capture=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
@@ -578,7 +539,10 @@ async function api(req, res, p) {
   }
   if (p === '/api/library') return sendJson(res, 200, library.list());
   if (p === '/api/library/folders' && req.method === 'POST') return sendJson(res, 200, await library.setFolders(body.folders || []));
-  if (p === '/api/library/rescan' && req.method === 'POST') { library.scan(); return sendJson(res, 200, { ok: true }); }
+  if (p === '/api/library/rescan' && req.method === 'POST') {
+    library.scan().catch(error => console.error('scan failed', error));
+    return sendJson(res, 200, { ok: true });
+  }
   if ((m = p.match(/^\/api\/probe\/(\w+)$/))) { const i = library.items.get(m[1]); if (i) { i.info = null; i.probeError = null; } await library.probe(m[1]); return sendJson(res, 200, { ok: true }); }
   if ((m = p.match(/^\/api\/prepare\/(\w+)$/)) && req.method === 'POST') {
     try { library.prepare(m[1], body); return sendJson(res, 200, { ok: true }); } catch (e) { return sendJson(res, 400, { error: e.message }); }
@@ -589,16 +553,12 @@ async function api(req, res, p) {
     library.removePrepared(m[1]); return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/settings' && req.method === 'POST') {
-    if ('uploadMbps' in body) config.uploadMbps = Math.max(0, Number(body.uploadMbps) || 0);
-    if ('webcamMode' in body && ['auto', 'relay', 'direct'].includes(body.webcamMode)) { config.webcamMode = body.webcamMode; save(); room.updateIce(); }
-    if ('cloudflareTurn' in body) {
-      const c = body.cloudflareTurn || {};
-      const keyId = String(c.keyId || '').trim().replace(/[^A-Za-z0-9_-]/g, ''), token = String(c.token || '').trim().replace(/\s/g, '');
-      config.cloudflareTurn = keyId && token ? { keyId, token } : null;
-      save();
-      if (networkActive()) await runNetworkJob(refreshCloudflareTurn);
-      room.updateIce();
+    if (typeof body.upnp === 'boolean') { config.upnp = body.upnp; delete cliOriginal.upnp; }
+    if (typeof body.upnpInterface === 'string') {
+      if (body.upnpInterface && !localIPv4s().some(item => item.address === body.upnpInterface)) return sendJson(res, 400, { error: 'Choose a network adapter connected to this PC.' });
+      config.upnpInterface = body.upnpInterface;
     }
+    if ('uploadMbps' in body) config.uploadMbps = Math.max(0, Number(body.uploadMbps) || 0);
     if ('publicLink' in body) {
       config.publicLink = !!body.publicLink;
       save();
@@ -607,7 +567,6 @@ async function api(req, res, p) {
         if (networkActive()) await ts.setFunnel(config.publicLink);
       });
       room.broadcastHosts({ type: 'network' });
-      room.updateIce();
       printInvite();
     }
     if ('publicHost' in body) { config.publicHost = String(body.publicHost || '').trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, '').replace(/[^A-Za-z0-9.-]/g, ''); delete cliOriginal.publicHost; }
@@ -707,10 +666,14 @@ async function handler(req, res) {
   if ((viaTunnel(req) || viaFunnel(req)) && guard.isBlocked(clientIp(req))) { req.socket.destroy(); return; }
   securityHeaders(req, res);
   const local = isLocal(req);
-  activeSockets.set(req.socket, local);
+  trackHttpSocket(req.socket, local);
   const secure = isSecure(req);
   try {
-    if (!networkActive() && (!local || p.startsWith('/join/'))) return notFound(req, res, 'server stopped');
+    if (!networkActive() && (!local || p.startsWith('/join/'))) {
+      const invitePath = p.match(/^\/join\/([A-Za-z0-9]+)\/?$/);
+      const invited = safeEq(invitePath?.[1], room.roomKey) || (safeEq(cookieKey(req), room.roomKey) && sessions.read(req));
+      return notFound(req, res, 'server stopped', { countStrike: !invited });
+    }
     if (!['GET', 'HEAD', 'POST', 'DELETE'].includes(req.method)) return notFound(req, res, 'method');
     // Guests always use the encrypted https link (unless the host chose "plain" in config.json).
     if (!local && !secure && config.linkMode !== 'plain') {
@@ -795,7 +758,7 @@ async function handler(req, res) {
 // One port answers both plain http:// (this PC only) and https:// (guests). We peek at the first byte.
 const tlsFile = path.join(ROOT, 'cache', 'https-cert.json');
 fs.mkdirSync(path.dirname(tlsFile), { recursive: true });
-const tlsCert = cert.loadOrCreate(tlsFile, []);
+let tlsCert = cert.loadOrCreate(tlsFile, []);
 const httpServer = http.createServer({ maxHeaderSize: 16384 }, handler);
 const tls = require('tls');
 let trustedCtx = null; // the Let's Encrypt certificate for this PC's Tailscale name, when we have one
@@ -815,8 +778,6 @@ for (const s of [httpServer, httpsServer]) {
 }
 
 function onFrontConnection(sock) {
-  activeSockets.set(sock, false);
-  sock.once('close', () => activeSockets.delete(sock));
   sock.on('error', () => {});
   if (!guard.admit(sock)) { sock.destroy(); return; }
   sock.setTimeout(15000, () => sock.destroy()); // silent connections are dropped
@@ -829,6 +790,10 @@ function onFrontConnection(sock) {
   });
 }
 const activeSockets = new Map();
+function trackHttpSocket(socket, local) {
+  if (!activeSockets.has(socket)) socket.once('close', () => activeSockets.delete(socket));
+  activeSockets.set(socket, local);
+}
 const front = net.createServer(onFrontConnection);
 
 let localV6Note = null;
@@ -845,6 +810,7 @@ function listenLocalV6() {
 }
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const guestSockets = new Set();
 function onUpgrade(req, socket, head) {
   let u;
   try { u = new URL(req.url, 'http://x'); } catch { socket.destroy(); return; }
@@ -854,44 +820,69 @@ function onUpgrade(req, socket, head) {
   // the page must come from this same address (blocks other websites from connecting)
   let originOk = true;
   if (req.headers.origin) { try { const origin = new URL(req.headers.origin); originOk = origin.origin === `${isSecure(req) ? 'https' : 'http'}://${effectiveHost(req)}`; } catch { originOk = false; } }
-  if (u.pathname !== '/ws' || !role || (role === 'guest' && (!networkActive() || !session)) || !originOk || guard.isBlocked(clientIp(req)) || (!local && !isSecure(req) && config.linkMode !== 'plain')) {
+  if (u.pathname !== '/ws' || !role || (role === 'guest' && !session) || !originOk || guard.isBlocked(clientIp(req)) || (!local && !isSecure(req) && config.linkMode !== 'plain')) {
     if (!local && !room.hasAdmittedIp(clientIp(req))) guard.strike(clientIp(req), 'websocket');
     socket.destroy();
     return;
   }
-  activeSockets.set(socket, local);
   wss.handleUpgrade(req, socket, head, ws => {
-    ws.isAlive = true;
-    ws.on('pong', () => { ws.isAlive = true; });
-    const reqInfo = { host: req.headers.host, funnel: viaFunnel(req) };
-    room.onConnection(ws, u.searchParams.get('k'), { iceFor: () => iceServersFor(reqInfo), relayOnly: () => !directCams(), local, ip: clientIp(req), session });
+    // Let ws send the close frame on both HTTP and TLS. Destroying the
+    // underlying socket first hides the reason from the guest's browser.
+    activeSockets.delete(socket);
+    if (role === 'guest') {
+      if (!networkActive()) {
+        ws.on('error', () => {});
+        ws.close(4010, 'server-stopped');
+        return;
+      }
+      guestSockets.add(ws);
+      ws.once('close', () => guestSockets.delete(ws));
+    }
+    ws.missedPings = 0;
+    ws.on('pong', () => { ws.missedPings = 0; });
+    room.onConnection(ws, u.searchParams.get('k'), { local, ip: clientIp(req), session });
   });
 }
 httpServer.on('upgrade', onUpgrade);
 httpsServer.on('upgrade', onUpgrade);
 setInterval(() => {
   for (const ws of wss.clients) {
-    if (!ws.isAlive) { ws.terminate(); continue; }
-    ws.isAlive = false;
+    if (ws.readyState !== 1) continue;
+    // Allow a delayed pong during a browser stall or a PC sleep/wake cycle.
+    if (ws.missedPings >= 2) { ws.terminate(); continue; }
+    ws.missedPings++;
     try { ws.ping(); } catch {}
   }
 }, 20000);
 
 function openBrowser(url) {
   if (flag('--no-open')) return;
+  if (config.hostBrowser === 'chrome') {
+    extensionSetup.openChrome(url).catch(error => {
+      const message = `Could not open Watch Party in Chrome. ${error.message}`;
+      console.warn(message);
+      notify(message);
+    });
+    return;
+  }
   const cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
   try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch {}
 }
 
 let lastPrinted = null;
 // A small status file (for troubleshooting): which link friends get and why. No room key in it.
-setInterval(() => {
+const statusTimer = setInterval(() => {
   try {
+    if (tlsCert.notAfter - Date.now() <= 7 * 24 * 3600e3) {
+      const renewed = cert.loadOrCreate(tlsFile, []);
+      httpsServer.setSecureContext({ key: renewed.key, cert: renewed.cert, minVersion: 'TLSv1.2' });
+      tlsCert = renewed;
+    }
     fs.writeFileSync(path.join(ROOT, config.cacheDir || 'cache', 'status.json'), JSON.stringify({
       at: new Date().toISOString(), pid: process.pid, localV6: localV6Note || 'ok', inviteBase: (joinUrl() || '').split('/join/')[0] || null, router: mapper.state.status,
       server: serverInfo(),
       tailscale: { tool: ts.bin, name: ts.name, online: ts.online, trusted: !!ts.cert, funnelWanted: !!config.publicLink, funnelOn: !!ts.funnel.on, funnelError: ts.funnel.error, statusError: ts.statusError },
-      webcams: { mode: config.webcamMode, direct: directCams(), cloudflare: !!cfTurn.servers, cloudflareError: cfTurn.error },
+      webcams: { transport: 'websocket-webm-v1' },
     }, null, 2));
   } catch { /* ignore */ }
 }, 10000);
@@ -964,14 +955,17 @@ let awake = null;
   if (process.platform !== 'win32' || flag('--allow-sleep')) return;
   const ps = `$s='[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);';` +
     `$t=Add-Type -MemberDefinition $s -Name P -Namespace W -PassThru;` +
-    `while ($true) { $t::SetThreadExecutionState(0x80000001) | Out-Null; if (-not (Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue)) { break }; Start-Sleep 30 }`;
+    `$p=Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue;if (-not $p) { exit };[void]$p.Handle;` +
+    `while (-not $p.HasExited) { $t::SetThreadExecutionState(2147483649) | Out-Null; if ($p.WaitForExit(30000)) { break } };` +
+    `$t::SetThreadExecutionState(2147483648) | Out-Null`;
   const encoded = Buffer.from(ps, 'utf16le').toString('base64');
   try { awake = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { stdio: 'ignore', windowsHide: true }); awake.on('error', () => {}); } catch {}
 })();
 
 setInterval(() => {
   if (shuttingDown) return;
-  if (!flag('--stay') && lifecycle.playerClosed()) {
+  const hosts = [...room.clients.values()].filter(c => c.role === 'host' && c.ws.readyState === 1);
+  if (!flag('--stay') && lifecycle.playerClosed({ hostWindowIds: hosts.map(c => c.windowId) })) {
     console.log('  The player window was closed. Stopping.');
     shutdown();
     return;
@@ -983,11 +977,14 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(statusTimer);
+  // Network cleanup must never leave an invisible local process running.
+  setTimeout(() => process.exit(0), Number(process.env.WP_SHUTDOWN_TIMEOUT_MS) || 5000);
   if (awake) { try { awake.kill(); } catch {} }
-  await stopSharing();
   library.shutdown();
   room.liveCaptioner.stop(); room.highlights.stop();
   room.shutdown();
+  await stopSharing();
   await new Promise(r => setTimeout(r, 600)); // let stopped conversions release their files
   clearSessionCache(library.cacheDir);
   if (path.resolve(ROOT, 'cache') !== library.cacheDir) clearSessionCache(path.join(ROOT, 'cache'));

@@ -2,11 +2,22 @@
 // Runs a free Cloudflare "quick tunnel" so friends can reach this PC over https without router setup.
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
+const fs = require('node:fs');
+
+function executableIdentity(file) {
+  try {
+    const target = fs.realpathSync(file);
+    const stat = fs.statSync(target);
+    if (stat.isFile()) return { target, signature: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` };
+  } catch { /* the executable was removed or is inaccessible */ }
+  return null;
+}
 
 class Tunnel extends EventEmitter {
   constructor(bin, port) {
     super();
     this.bin = bin;
+    this.executable = bin ? executableIdentity(bin) : null;
     this.port = port;
     this.url = null;
     this.status = bin ? 'starting' : 'missing';
@@ -19,9 +30,16 @@ class Tunnel extends EventEmitter {
 
   start() {
     if (!this.bin || this.stopped || this.proc) return;
+    const current = executableIdentity(this.bin);
+    if (!current || current.target !== this.executable?.target || current.signature !== this.executable.signature) {
+      this.status = 'down';
+      this.lastLog = 'The Cloudflare executable changed or disappeared. Reopen Watch Party after checking the installation.';
+      this.emit('change');
+      return;
+    }
     this.status = 'starting';
     this.emit('change');
-    const p = spawn(this.bin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${this.port}`], { windowsHide: true });
+    const p = spawn(current.target, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${this.port}`], { windowsHide: true });
     this.proc = p;
     const onData = d => {
       if (this.proc !== p || this.stopped) return;
